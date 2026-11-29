@@ -593,6 +593,14 @@
       "description": "Makes the volume slider exponential so it's easier to select lower volumes.",
       "name": "Exponential Volume"
     },
+    "full-shuffle": {
+      "description": "Plays and shuffles the whole playlist instead of the first ~50 songs, keeps the playing song when shuffle is toggled, and keeps shuffle on when you start another song",
+      "menu": {
+        "keep-shuffle": "Keep shuffle on when starting another song",
+        "load-whole-playlist": "Load the whole playlist into the queue"
+      },
+      "name": "Full Playlist Shuffle"
+    },
     "in-app-menu": {
       "description": "Gives menu-bars a fancy, dark or album-color look",
       "menu": {

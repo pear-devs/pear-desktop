@@ -9,6 +9,8 @@ import type { ConnectionEventUnion } from '@/plugins/music-together/connection';
 import type { QueueItem } from '@/types/datahost-get-state';
 import type { QueueElement, Store } from '@/types/queue';
 
+const SESSION_ATTR = 'music-together-session';
+
 const getHeaderPayload = (() => {
   let payload: {
     items?: QueueItem[] | undefined;
@@ -296,6 +298,7 @@ export class Queue {
     if (this.originalDispatch)
       this.queue.queue.store.store.dispatch = this
         .originalDispatch as Store['dispatch'];
+    document.documentElement.removeAttribute(SESSION_ATTR);
   }
 
   injection() {
@@ -304,6 +307,9 @@ export class Queue {
       return;
     }
 
+    // Lets other plugins that change the queue (full-shuffle) stay out of
+    // the way while a session owns it.
+    document.documentElement.setAttribute(SESSION_ATTR, '');
     this.originalDispatch = this.queue.queue.store.store.dispatch;
     this.queue.queue.store.store.dispatch = (event) => {
       if (!this.queue || !this.owner) {

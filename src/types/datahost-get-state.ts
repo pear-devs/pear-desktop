@@ -1479,9 +1479,19 @@ export interface Queue {
   responsiveSignals: ResponsiveSignals;
   selectedItemIndex: number;
   shuffleEnabled: boolean;
-  shuffleEndpoints: null;
+  shuffleEndpoints: ShuffleEndpoints | null;
   steeringChips: SteeringChips;
   watchNextType: null;
+}
+
+/** The shuffle button's endpoints: default shuffles, toggled un-shuffles. */
+export interface ShuffleEndpoints {
+  defaultServiceEndpoint?: ShuffleServiceEndpoint;
+  toggledServiceEndpoint?: ShuffleServiceEndpoint;
+}
+
+export interface ShuffleServiceEndpoint {
+  watchPlaylistEndpoint?: { playlistId?: string; params?: string };
 }
 
 export interface QueueHeader {
