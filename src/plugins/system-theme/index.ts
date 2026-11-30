@@ -87,6 +87,8 @@ class LightTheme {
   }
 
   stop() {
+    // A logo fetch that finishes later must not scan again.
+    this.light = false;
     this.darkQuery.removeEventListener('change', this.apply);
     this.albumColorObserver.disconnect();
     this.observer?.disconnect();
