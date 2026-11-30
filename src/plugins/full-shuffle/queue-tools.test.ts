@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test';
 
 import {
   hasVideo,
+  indexOfEntry,
   isFinitePlaylist,
   parseContinuation,
   parseWatchNext,
@@ -97,4 +98,14 @@ test('only finite playlists are loaded in full', () => {
   expect(isFinitePlaylist('PLdshE9Fnm-qyACgmWRd9pRE3EzKDK1u0X')).toBe(true);
   expect(isFinitePlaylist('RDAMVMIvfsfS6NVUc')).toBe(false);
   expect(isFinitePlaylist(undefined)).toBe(false);
+});
+
+test('finds the same entry of a video added twice', () => {
+  const entry = (setId: string) =>
+    ({
+      playlistPanelVideoRenderer: { videoId: 'a', playlistSetVideoId: setId },
+    }) as unknown as QueueItem;
+  const items = [entry('s1'), track('b'), entry('s2')];
+  expect(indexOfEntry(items, entry('s2'), 'a')).toBe(2);
+  expect(indexOfEntry(items, track('a'), 'a')).toBe(0);
 });

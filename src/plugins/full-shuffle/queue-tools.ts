@@ -92,6 +92,21 @@ export const withoutDuplicates = (
   });
 };
 
+// Matches the same playlist entry first, so a video added twice keeps both.
+export const indexOfEntry = (
+  items: QueueItem[],
+  entry: QueueItem | undefined,
+  videoId: string,
+) => {
+  const setId = videoRenderer(entry)?.playlistSetVideoId;
+  const bySetId = setId
+    ? items.findIndex((it) => videoRenderer(it)?.playlistSetVideoId === setId)
+    : -1;
+  return bySetId >= 0
+    ? bySetId
+    : items.findIndex((item) => hasVideo(item, videoId));
+};
+
 // `selectedItemIndex` can be stale; the entry's `selected` flag isn't. The
 // player may also play a stand-in video that isn't in the queue.
 export const playingIndex = (items: QueueItem[], videoId: string) => {

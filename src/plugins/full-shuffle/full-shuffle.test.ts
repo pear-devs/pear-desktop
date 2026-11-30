@@ -32,6 +32,10 @@ const page = (items: QueueItem[], next?: string) => ({
   },
 });
 
+const watchNext = (items: QueueItem[]) => ({
+  contents: { playlistPanelRenderer: { contents: items } },
+});
+
 const settle = async () => {
   for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
 };
@@ -87,6 +91,7 @@ const setup = ({
   } as unknown as Store;
   let nativeShuffles = 0;
   let session = false;
+  let onSession: (() => void) | undefined;
   const queue = {
     store: { store },
     continuation: continuation ?? undefined,
@@ -126,6 +131,10 @@ const setup = ({
       app: () => app,
       log: () => {},
       musicTogetherSession: () => session,
+      watchSession: (listener) => {
+        onSession = listener;
+        return () => (onSession = undefined);
+      },
       fetchTimeoutMs: 50,
     },
   );
@@ -137,7 +146,11 @@ const setup = ({
     requests,
     items: () => idsOf(state.queue.items),
     nativeShuffles: () => nativeShuffles,
-    setSession: (on: boolean) => (session = on),
+    shuffleEnabled: () => state.queue.shuffleEnabled,
+    setSession: (on: boolean) => {
+      session = on;
+      onSession?.();
+    },
   };
 };
 
@@ -263,4 +276,45 @@ test('stays out of the way during a session that started earlier', async () => {
   expect(env.requests).toHaveLength(0);
   env.queue.shuffle();
   expect(env.nativeShuffles()).toBe(1);
+});
+
+test('takes over again when a session that started earlier ends', async () => {
+  const env = setup({
+    continuation: null,
+    respond: () => Promise.resolve(watchNext([item('b'), item('a')])),
+  });
+  // Music Together wraps dispatch first, then the plugin is turned on.
+  const native = env.store.dispatch;
+  env.store.dispatch = (action) => native(action);
+  env.setSession(true);
+  env.plugin.attach();
+  // The session ends: it restores the dispatch it found.
+  env.store.dispatch = native;
+  env.setSession(false);
+  expect(env.store.dispatch).not.toBe(native);
+  env.queue.shuffle();
+  await settle();
+  expect(env.nativeShuffles()).toBe(0);
+  expect(env.requests).toHaveLength(1);
+  expect(env.shuffleEnabled()).toBe(true);
+});
+
+test('the last shuffle toggle wins when responses arrive out of order', async () => {
+  const pending: ((value: unknown) => void)[] = [];
+  const env = setup({
+    continuation: null,
+    respond: () => new Promise((resolve) => pending.push(resolve)),
+  });
+  env.plugin.attach();
+  await settle();
+  env.queue.shuffle(); // on
+  env.queue.shuffle(); // off
+  await settle();
+  expect(pending).toHaveLength(2);
+  pending[0](watchNext([item('b'), item('a')]));
+  await settle();
+  pending[1](watchNext([item('a'), item('b')]));
+  await settle();
+  expect(env.shuffleEnabled()).toBe(false);
+  expect(env.items()).toEqual(['a', 'b']);
 });

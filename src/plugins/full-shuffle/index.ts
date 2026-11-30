@@ -23,6 +23,14 @@ const page: Page = {
   // Set by Music Together while a session runs (music-together/queue/queue.ts).
   musicTogetherSession: () =>
     document.documentElement.hasAttribute('music-together-session'),
+  watchSession: (listener) => {
+    const observer = new MutationObserver(listener);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['music-together-session'],
+    });
+    return () => observer.disconnect();
+  },
   fetchTimeoutMs: DEFAULT_FETCH_TIMEOUT_MS,
 };
 

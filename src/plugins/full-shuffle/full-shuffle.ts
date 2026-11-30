@@ -1,5 +1,5 @@
 import {
-  hasVideo,
+  indexOfEntry,
   isFinitePlaylist,
   type NextResponse,
   type ParsedPanel,
@@ -31,6 +31,8 @@ export type Page = {
   app: () => MusicPlayerAppElement | null;
   log: (...args: unknown[]) => void;
   musicTogetherSession: () => boolean;
+  /** Calls the listener when a session starts or ends; returns an unwatch. */
+  watchSession: (listener: () => void) => () => void;
   fetchTimeoutMs: number;
 };
 
@@ -61,6 +63,10 @@ export class FullShuffle {
   private shuffleHook: (() => unknown) | null = null;
   private shuffleWasOwnProperty = false;
   private detached = false;
+  private hookedDuringSession = false;
+  private unwatchSession: (() => void) | null = null;
+  /** Bumped by each rebuild; an older rebuild that is still pending yields. */
+  private rebuildRequest = 0;
   private inFlight: { continuation: string; generation: number } | undefined;
 
   /** Bumped whenever the queue is replaced; stale async work checks it. */
@@ -96,6 +102,8 @@ export class FullShuffle {
     this.originalDispatch = store.dispatch;
     this.dispatchHook = (action) => this.onDispatch(action);
     store.dispatch = this.dispatchHook;
+    this.hookedDuringSession = this.page.musicTogetherSession();
+    this.unwatchSession = this.page.watchSession(this.onSessionChange);
 
     const queue = this.queueEl!.queue;
     this.originalShuffle = queue.shuffle;
@@ -111,6 +119,8 @@ export class FullShuffle {
   detach() {
     if (this.detached || !this.store || !this.queueEl) return;
     this.detached = true;
+    this.unwatchSession?.();
+    this.unwatchSession = null;
     const queue = this.queueEl.queue;
 
     // If another plugin (Music Together) wrapped ours, leave our hooks in its
@@ -133,6 +143,19 @@ export class FullShuffle {
     this.inFlight = undefined;
     this.generation++;
   }
+
+  // A session that was running when we attached restores the dispatch it
+  // found when it ends, which drops our hook; put it back.
+  private readonly onSessionChange = () => {
+    if (this.detached || !this.store || this.page.musicTogetherSession()) return;
+    if (!this.hookedDuringSession) return;
+    this.hookedDuringSession = false;
+    if (this.store.dispatch !== this.dispatchHook) {
+      this.originalDispatch = this.store.dispatch;
+      this.store.dispatch = this.dispatchHook!;
+    }
+    this.loadRest().catch(this.page.log);
+  };
 
   private get state() {
     return this.store!.getState().queue;
@@ -252,6 +275,9 @@ export class FullShuffle {
     if (!videoId) return 'failed';
 
     const generation = this.generation;
+    const request = ++this.rebuildRequest;
+    const superseded = () =>
+      generation !== this.generation || request !== this.rebuildRequest;
     let parsed: ParsedPanel;
     try {
       const shuffleParams =
@@ -267,14 +293,14 @@ export class FullShuffle {
         }),
       );
     } catch (error) {
-      if (generation !== this.generation) return 'superseded';
+      if (superseded()) return 'superseded';
       this.page.log('could not rebuild queue', error);
       return 'failed';
     }
 
-    if (generation !== this.generation || !this.isActive()) return 'superseded';
+    if (superseded() || !this.isActive()) return 'superseded';
 
-    const index = parsed.items.findIndex((item) => hasVideo(item, videoId));
+    const index = indexOfEntry(parsed.items, current, videoId);
     if (
       index < 0 ||
       !this.state.items.includes(current) ||
