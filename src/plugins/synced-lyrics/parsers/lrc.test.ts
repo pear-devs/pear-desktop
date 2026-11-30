@@ -142,3 +142,70 @@ test('karaoke', () => {
     tags: [],
   });
 });
+
+test('offset and KuGou/NetEase style timestamps', () => {
+  const lrc = LRC.parse(
+    `\uFEFF[id:$00000000]
+[ar:Pitbull]
+[offset:500]
+[00:00.40]Girl my body don't lie
+[00:02.345]Red one
+[00:04:70]Let it rain over me`,
+  );
+
+  expect(lrc.lines).toStrictEqual([
+    { duration: 900, text: '', words: [], time: '00:00:00', timeInMs: 0 },
+    {
+      duration: 1945,
+      text: "Girl my body don't lie",
+      words: [],
+      time: '00:00:90',
+      timeInMs: 900,
+    },
+    {
+      duration: 2355,
+      text: 'Red one',
+      words: [],
+      time: '00:02:84',
+      timeInMs: 2845,
+    },
+    {
+      duration: Infinity,
+      text: 'Let it rain over me',
+      words: [],
+      time: '00:05:20',
+      timeInMs: 5200,
+    },
+  ]);
+});
+
+test('NetEase and KuGou real samples produce contiguous highlightable durations', () => {
+  const netEaseLrc = LRC.parse(
+    `[00:00.00] 作词 : Marc Anthony
+[00:00.13]Girl my body don't lie
+[00:01.98]I'm outta my mind
+[00:03.96]Let it rain over me`,
+  );
+
+  expect(
+    netEaseLrc.lines.map((l) => [l.time, l.timeInMs, l.duration, l.text]),
+  ).toStrictEqual([
+    ['00:00:00', 0, 130, '作词 : Marc Anthony'],
+    ['00:00:13', 130, 1850, "Girl my body don't lie"],
+    ['00:01:98', 1980, 1980, "I'm outta my mind"],
+    ['00:03:96', 3960, Infinity, 'Let it rain over me'],
+  ]);
+
+  const kuGouLrc = LRC.parse(
+    "[id:$00000000]\r\n[ar:Pitbull]\r\n[by:]\r\n[offset:8]\r\n[00:00.40]Girl my body don't lie\r\n[00:02.34]Red one\r\n[00:02.81]I'm outta my mind",
+  );
+
+  expect(
+    kuGouLrc.lines.map((l) => [l.time, l.timeInMs, l.duration, l.text]),
+  ).toStrictEqual([
+    ['00:00:00', 0, 408, ''],
+    ['00:00:40', 408, 1940, "Girl my body don't lie"],
+    ['00:02:34', 2348, 470, 'Red one'],
+    ['00:02:81', 2818, Infinity, "I'm outta my mind"],
+  ]);
+});
