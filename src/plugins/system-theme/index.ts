@@ -1,6 +1,7 @@
 import { t } from '@/i18n';
 import { createPlugin, LoggerPrefix } from '@/utils';
 
+import { backdropLuminance, wantsLightText } from './backdrop';
 import {
   collectThemedVariables,
   DARK_ATTR,
@@ -21,6 +22,22 @@ export type SystemThemePluginConfig = {
 const STYLE_ID = 'pear-system-theme';
 // Only the artist photo; other backdrops (home) turn light with the page.
 const PHOTO_HEADER = 'ytmusic-immersive-header-renderer';
+// Text on the photo that follows how bright the photo is behind it.
+const PHOTO_TEXT = `${PHOTO_HEADER} h1, ${PHOTO_HEADER} .subtitle-container`;
+const MEASURE = 'system-theme:measure';
+
+type Box = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** The part's own text colour, so its text is not read as backdrop. */
+  ignore?: [number, number, number];
+  /** Opaque controls in the box (a pill button, the avatar), box-relative. */
+  holes: Rect[];
+};
+type Rect = { x: number; y: number; width: number; height: number };
+type Measure = (boxes: Box[]) => Promise<(number | null)[]>;
 
 // Album Color Theme paints the app in dark album colours; light mode yields.
 const albumColorActive = () =>
@@ -43,6 +60,64 @@ const overPhoto = (part: Element) => {
     )
     .find((el) => !part.contains(el) && isOpaque(el));
   return !!behind?.closest(PHOTO_HEADER);
+};
+
+/** Area covered by the part's own text, not the full width of its row. */
+const textArea = (part: Element) => {
+  const area = {
+    left: Infinity,
+    top: Infinity,
+    right: -Infinity,
+    bottom: -Infinity,
+  };
+  const walker = document.createTreeWalker(part, NodeFilter.SHOW_TEXT);
+  const range = document.createRange();
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (!node.textContent?.trim()) continue;
+    range.selectNodeContents(node);
+    for (const rect of Array.from(range.getClientRects())) {
+      area.left = Math.min(area.left, rect.left);
+      area.top = Math.min(area.top, rect.top);
+      area.right = Math.max(area.right, rect.right);
+      area.bottom = Math.max(area.bottom, rect.bottom);
+    }
+  }
+  return area.left < area.right ? area : null;
+};
+
+/** Where the part's text and icons are, plus their colour to look past. */
+const boxOf = (part: Element): Box | null => {
+  const box = part.matches(PHOTO_TEXT)
+    ? textArea(part)
+    : part.getBoundingClientRect();
+  if (!box) return null;
+  const x = Math.max(0, Math.round(box.left));
+  const y = Math.max(0, Math.round(box.top));
+  const width = Math.min(window.innerWidth, Math.round(box.right)) - x;
+  const height = Math.min(window.innerHeight, Math.round(box.bottom)) - y;
+  if (width < 1 || height < 1) return null;
+  const color = parseColor(getComputedStyle(part).color);
+  const holes: Rect[] = [];
+  for (const el of Array.from(part.querySelectorAll('*'))) {
+    if (!isOpaque(el) || !el.checkVisibility()) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width && r.height) {
+      holes.push({
+        x: r.left - x,
+        y: r.top - y,
+        width: r.width,
+        height: r.height,
+      });
+    }
+  }
+  return {
+    x,
+    y,
+    width,
+    height,
+    ignore: color ? [color[0], color[1], color[2]] : undefined,
+    holes,
+  };
 };
 
 const log = (...args: unknown[]) =>
@@ -72,8 +147,12 @@ class LightTheme {
   });
   private topBarTimer: ReturnType<typeof setTimeout> | undefined;
   private scanTimer: ReturnType<typeof setTimeout> | undefined;
+  private measureRun = 0;
 
-  constructor(private mode: ThemeMode) {
+  constructor(
+    private mode: ThemeMode,
+    private readonly measure: Measure,
+  ) {
     this.style.id = STYLE_ID;
   }
 
@@ -134,26 +213,61 @@ class LightTheme {
   }
 
   /**
-   * The top bar and the narrow side menu are see-through until the page
-   * scrolls; the parts of them over an artist photo stay dark.
+   * The artist photo can be dark or bright. The title on it, and the top bar
+   * and narrow side menu (see-through until the page scrolls), get light or
+   * dark text from how bright the photo is right behind them.
    */
   private readonly updateTopBar = () => {
+    const run = ++this.measureRun;
     const layout = document.querySelector('ytmusic-app-layout');
     const bar = document.querySelector('ytmusic-nav-bar');
     if (!layout || !bar) return;
+    const light = document.documentElement.hasAttribute(LIGHT_ATTR);
     const photoPage =
-      document.documentElement.hasAttribute(LIGHT_ATTR) &&
-      !layout.classList.contains('content-scrolled') &&
+      light &&
       Array.from(document.querySelectorAll(PHOTO_HEADER)).some((header) =>
         header.checkVisibility(),
       );
-    const parts = [
+    // The bar and side menu turn solid once the page scrolls.
+    const chromeSeeThrough = !layout.classList.contains('content-scrolled');
+    const chrome = [
       ...Array.from(bar.children),
       document.querySelector('#mini-guide'),
+    ].filter((part) => part !== null);
+    const parts = [
+      ...chrome.map((part) => ({ part, seeThrough: chromeSeeThrough })),
+      ...Array.from(document.querySelectorAll(PHOTO_TEXT), (part) => ({
+        part,
+        seeThrough: true,
+      })),
     ];
-    for (const part of parts) {
-      part?.toggleAttribute(DARK_ATTR, photoPage && overPhoto(part));
+
+    const onPhoto: Element[] = [];
+    const boxes: Box[] = [];
+    for (const { part, seeThrough } of parts) {
+      const box =
+        photoPage && seeThrough && overPhoto(part) ? boxOf(part) : null;
+      if (box) {
+        onPhoto.push(part);
+        boxes.push(box);
+      } else {
+        part.removeAttribute(DARK_ATTR);
+      }
     }
+    if (!boxes.length) return;
+
+    this.measure(boxes)
+      .then((values) => {
+        if (run !== this.measureRun) return;
+        onPhoto.forEach((part, i) => {
+          const value = values[i];
+          // No screenshot (e.g. hidden window): keep what it has.
+          if (value === null || value === undefined) return;
+          const lightText = wantsLightText(value, part.hasAttribute(DARK_ATTR));
+          part.toggleAttribute(DARK_ATTR, lightText);
+        });
+      })
+      .catch(log);
   };
 
   // The side menu animates open and closed.
@@ -193,9 +307,14 @@ class LightTheme {
     this.watchTopBar();
   }
 
-  // A <link> stylesheet can only be read once it has loaded.
+  // A <link> stylesheet can only be read once it has loaded; the artist photo
+  // has to be there before it can be measured.
   private readonly onLoad = (event: Event) => {
-    if (event.target instanceof HTMLLinkElement) this.scheduleScan();
+    const target = event.target;
+    if (target instanceof HTMLLinkElement) this.scheduleScan();
+    if (target instanceof HTMLImageElement && target.closest(PHOTO_HEADER)) {
+      this.updateTopBarSoon();
+    }
   };
 
   private scheduleScan() {
@@ -250,7 +369,12 @@ class LightTheme {
     const css = [
       ...generated,
       this.logoRule,
-      `html[${LIGHT_ATTR}] [${DARK_ATTR}]{${darkVariables}}`,
+      // A soft halo in the opposite colour keeps photo text readable on busy
+      // photos; on a plain backdrop it is the backdrop colour and invisible.
+      `html[${LIGHT_ATTR}] :is(${PHOTO_TEXT}){text-shadow:0 0 12px rgba(255,255,255,0.7)}`,
+      `html[${LIGHT_ATTR}] :is(${PHOTO_TEXT})[${DARK_ATTR}]{text-shadow:0 0 12px rgba(0,0,0,0.6)}`,
+      // `color` too: text that inherits it from a light parent.
+      `html[${LIGHT_ATTR}] [${DARK_ATTR}]{${darkVariables};color:var(--ytmusic-text-primary)}`,
     ].join('\n');
     if (this.style.textContent !== css) this.style.textContent = css;
     if (document.head.lastElementChild !== this.style) {
@@ -333,14 +457,45 @@ export default createPlugin<
       },
     }));
   },
+  backend: {
+    start({ ipc, window }) {
+      ipc.handle(MEASURE, (boxes: Box[]) =>
+        Promise.all(
+          boxes.map(async ({ ignore, holes, ...rect }) => {
+            const shot = await window.webContents.capturePage(rect);
+            if (shot.isEmpty()) return null;
+            const small = shot.resize({ width: Math.min(rect.width, 64) });
+            const { width, height } = small.getSize();
+            return backdropLuminance(small.toBitmap(), {
+              width,
+              ignore,
+              // Scaled to the small copy.
+              holes: holes.map((hole) => ({
+                x: (hole.x * width) / rect.width,
+                y: (hole.y * height) / rect.height,
+                width: (hole.width * width) / rect.width,
+                height: (hole.height * height) / rect.height,
+              })),
+            });
+          }),
+        ),
+      );
+    },
+    stop({ ipc }) {
+      ipc.removeHandler(MEASURE);
+    },
+  },
   renderer: {
     theme: null,
     lifecycle: 0,
-    async start({ getConfig }) {
+    async start({ getConfig, ipc }) {
       const lifecycle = this.lifecycle;
       const config = await getConfig();
       if (lifecycle !== this.lifecycle) return;
-      this.theme = new LightTheme(config.mode);
+      this.theme = new LightTheme(
+        config.mode,
+        (boxes) => ipc.invoke(MEASURE, boxes) as Promise<(number | null)[]>,
+      );
       this.theme.start();
     },
     onConfigChange(newConfig) {
