@@ -11,6 +11,17 @@ import hudStyle from './volume-hud.css?inline';
 
 import type { BackendContext } from '@/types/contexts';
 
+const isValidAccelerator = (accelerator: unknown): accelerator is string => {
+  if (typeof accelerator !== 'string') return false;
+
+  const normalized = accelerator.trim();
+  return (
+    normalized.length > 0 &&
+    normalized !== 'undefined' &&
+    normalized !== 'null'
+  );
+};
+
 export type PreciseVolumePluginConfig = {
   enabled: boolean;
   /**
@@ -191,16 +202,30 @@ export default createPlugin({
       ] as const;
 
       for (const [accelerator, toIncrease] of shortcuts) {
-        if (!accelerator || this.registeredShortcuts.has(accelerator)) {
+        if (
+          !isValidAccelerator(accelerator) ||
+          this.registeredShortcuts.has(accelerator)
+        ) {
           continue;
         }
 
-        if (
-          globalShortcut.register(accelerator, () =>
-            this.ipc?.send('changeVolume', toIncrease),
-          )
-        ) {
-          this.registeredShortcuts.add(accelerator);
+        try {
+          if (
+            globalShortcut.register(accelerator, () =>
+              this.ipc?.send('changeVolume', toIncrease),
+            )
+          ) {
+            this.registeredShortcuts.add(accelerator);
+          } else {
+            console.warn(
+              `[precise-volume] Could not register global shortcut "${accelerator}" (already in use?)`,
+            );
+          }
+        } catch (error) {
+          console.warn(
+            `[precise-volume] Invalid global shortcut "${accelerator}"`,
+            error,
+          );
         }
       }
     },
