@@ -216,13 +216,10 @@ export default createPlugin<
       let transitionVideoID: string | undefined;
       let currentVideoID: string | undefined;
       // The end trigger moved the old song to the transition audio and
-      // skipped to the next song; the navigation it causes finishes the handover
+      // skipped to the next song; the song change it causes finishes the handover
       let handedOver = false;
       let handoverTimeout: ReturnType<typeof setTimeout> | undefined;
       const fadingOut = new Set<HTMLAudioElement>();
-
-      const getVideoIDFromURL = (url: string) =>
-        new URLSearchParams(url.split('?')?.at(-1)).get('v');
 
       const fadeOptions = (fadeDuration?: number) => ({
         fadeScaling: this.config?.fadeScaling,
@@ -415,14 +412,19 @@ export default createPlugin<
         loadTransitionAudio(videoID).catch(() => {});
       };
 
-      window.navigation.addEventListener('navigate', (event) => {
-        const nextVideoID = getVideoIDFromURL(event.destination.url ?? '');
-        if (nextVideoID && nextVideoID !== currentVideoID) {
-          onSongChange(nextVideoID);
-        }
-      });
+      // The current song comes from the player, not the URL: with the player
+      // page closed (playing from a playlist or album page), the URL has no
+      // `v` and does not change between songs
+      const followPlayer = () => {
+        const videoID = api.getVideoData()?.video_id;
+        if (videoID && videoID !== currentVideoID) onSongChange(videoID);
+      };
+      api.addEventListener('videodatachange', followPlayer);
+      // Fires before `videodatachange`, which keeps manual skips smooth
+      video.addEventListener('emptied', followPlayer);
 
       video.addEventListener('timeupdate', () => {
+        followPlayer();
         if (handedOver) return;
         syncTransitionAudio();
         // The new song started without a `play` event: don't stay silent
@@ -460,8 +462,7 @@ export default createPlugin<
         if (!handedOver) fadeInVideo();
       });
 
-      const initialVideoID = getVideoIDFromURL(location.href);
-      if (initialVideoID) onSongChange(initialVideoID);
+      followPlayer();
     },
   },
 });
