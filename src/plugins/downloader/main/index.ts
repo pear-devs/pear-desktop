@@ -10,7 +10,7 @@ import { app, type BrowserWindow, dialog, ipcMain } from 'electron';
 import is from 'electron-is';
 import filenamify from 'filenamify';
 import lazyVar from 'lazy-var';
-import NodeID3 from 'node-id3';
+import { parseBuffer, updateBuffer, type TagPatch } from 'music-metadata/node';
 import {
   Innertube,
   UniversalCache,
@@ -505,7 +505,7 @@ async function downloadSongUnsafe(
     mkdirSync(dir);
   }
 
-  let fileBuffer = await iterableStreamToProcessedUint8Array(
+  const fileBuffer = await iterableStreamToProcessedUint8Array(
     iterableStream,
     targetFileExtension,
     metadata,
@@ -514,14 +514,6 @@ async function downloadSongUnsafe(
     sendFeedback,
     increasePlaylistProgress,
   );
-
-  if (fileBuffer && targetFileExtension === 'mp3') {
-    fileBuffer = await writeID3(
-      Buffer.from(fileBuffer),
-      metadata,
-      sendFeedback,
-    );
-  }
 
   if (fileBuffer) {
     writeFileSync(filePath, fileBuffer);
@@ -574,7 +566,8 @@ async function iterableStreamToProcessedUint8Array(
 
   const safeVideoName = randomBytes(32).toString('hex');
 
-  return await ffmpegMutex.runExclusive(async () => {
+  let existingTags: TagPatch = {};
+  const converted = await ffmpegMutex.runExclusive(async () => {
     try {
       const ffmpegInstance = await ffmpeg.get();
       if (!ffmpegInstance.isLoaded()) {
@@ -582,18 +575,13 @@ async function iterableStreamToProcessedUint8Array(
       }
 
       sendFeedback(t('plugins.downloader.backend.feedback.preparing-file'));
-      ffmpegInstance.FS(
-        'writeFile',
-        safeVideoName,
-        Buffer.concat(
-          await downloadChunks(
-            stream,
-            contentLength,
-            sendFeedback,
-            increasePlaylistProgress,
-          ),
-        ),
+      const input = Buffer.concat(
+        await downloadChunks(stream, contentLength, sendFeedback, increasePlaylistProgress),
       );
+      if (extension === 'mp3' && input.subarray(0, 4).equals(Buffer.from('ID3\x03'))) {
+        existingTags = (await parseBuffer(input, 'audio/mpeg')).common;
+      }
+      ffmpegInstance.FS('writeFile', safeVideoName, input);
 
       sendFeedback(t('plugins.downloader.backend.feedback.converting'));
 
@@ -614,6 +602,7 @@ async function iterableStreamToProcessedUint8Array(
           safeVideoName,
           ...presetFfmpegArgs,
           ...getFFmpegMetadataArgs(metadata),
+          ...(extension === 'mp3' ? ['-id3v2_version', '4'] : []),
           safeVideoNameWithExtension,
         );
       } finally {
@@ -632,6 +621,10 @@ async function iterableStreamToProcessedUint8Array(
     }
     return null;
   });
+
+  return converted && extension === 'mp3'
+    ? writeID3(converted, metadata, sendFeedback, existingTags)
+    : converted;
 }
 
 const getCoverBuffer = async (url: string) => {
@@ -640,39 +633,39 @@ const getCoverBuffer = async (url: string) => {
 };
 
 async function writeID3(
-  buffer: Buffer,
+  buffer: Uint8Array,
   metadata: CustomSongInfo,
   sendFeedback: (str: string, value?: number) => void,
+  existingTags: TagPatch,
 ) {
   try {
     sendFeedback(t('plugins.downloader.backend.feedback.writing-id3'));
-    const tags: NodeID3.Tags = {};
-
-    // Create the metadata tags
-    tags.title = metadata.title;
-    tags.artist = metadata.artist;
-
-    if (metadata.album) {
-      tags.album = metadata.album;
-    }
-
     const coverBuffer = await getCoverBuffer(metadata.imageSrc ?? '');
-    if (coverBuffer) {
-      tags.image = {
-        mime: 'image/png',
-        type: {
-          id: NodeID3.TagConstants.AttachedPicture.PictureType.FRONT_COVER,
-        },
-        description: 'thumbnail',
-        imageBuffer: coverBuffer,
-      };
-    }
+    const trackNumber = Number(metadata.trackId);
 
-    if (metadata.trackId) {
-      tags.trackNumber = metadata.trackId;
-    }
+    const hasTrackNumber = Number.isSafeInteger(trackNumber) && trackNumber > 0;
+    const trackTotal = hasTrackNumber
+      ? existingTags.trackTotal ?? (await parseBuffer(buffer, 'audio/mpeg')).common.trackTotal ?? null
+      : existingTags.trackTotal;
 
-    return NodeID3.write(tags, buffer);
+    return await updateBuffer(buffer, {
+      ...existingTags,
+      title: metadata.title ?? existingTags.title,
+      artist: metadata.artist ?? existingTags.artist,
+      album: metadata.album || existingTags.album,
+      trackNumber: hasTrackNumber ? trackNumber : existingTags.trackNumber,
+      trackTotal,
+      picture: coverBuffer
+        ? [
+            {
+              format: 'image/png',
+              type: 'Cover (front)',
+              description: 'thumbnail',
+              data: coverBuffer,
+            },
+          ]
+        : existingTags.picture,
+    });
   } catch (error: unknown) {
     sendError(error as Error, `${metadata.artist} - ${metadata.title}`);
     return null;
