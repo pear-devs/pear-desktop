@@ -1,0 +1,1020 @@
+import { prepareNativeGraph, type NativeGraph } from './audio-graph';
+import { MAX_PREFIX_BYTES, UmpParser, type MediaRange } from './ump';
+import { downsample, matchWaveform } from './waveform';
+
+import type { MusicPlayer } from '@/types/music-player';
+
+type GaplessPlayer = HTMLElement &
+  Pick<
+    MusicPlayer,
+    | 'getVideoData'
+    | 'getDuration'
+    | 'getCurrentTime'
+    | 'preloadVideoByPlayerVars'
+  >;
+interface Track {
+  videoId: string;
+  selected?: boolean;
+  navigationEndpoint?: {
+    watchEndpoint?: { playlistId?: string; playerParams?: string };
+  };
+}
+interface QueueRow {
+  playlistPanelVideoRenderer?: Track;
+  playlistPanelVideoWrapperRenderer?: {
+    primaryRenderer?: { playlistPanelVideoRenderer?: Track };
+  };
+}
+interface QueueAPI {
+  getItems(): QueueRow[];
+}
+interface QueueView extends HTMLElement {
+  queue?: QueueAPI;
+}
+interface Selection {
+  p: GaplessPlayer;
+  video: HTMLVideoElement;
+  queue?: QueueAPI;
+  currentId: string;
+  next: Track;
+  index: number;
+}
+interface Diagnostic {
+  event: string;
+  [key: string]: unknown;
+}
+interface Output {
+  ctx: AudioContext;
+  video: HTMLVideoElement;
+  master: GainNode;
+  delay: DelayNode;
+  gate: GainNode;
+  internalSeek: boolean;
+  setTrack(id: string): void;
+  refresh(): void;
+  update(): void;
+  release(): void;
+}
+interface CapturedRequest {
+  url: string;
+  init?: RequestInit;
+  body: BodyInit | Promise<BodyInit | undefined> | undefined;
+  bodyType?: string;
+}
+interface Continuation {
+  continuation: true;
+  from: number;
+  to: number;
+}
+type MediaRequest = CapturedRequest | Continuation;
+
+export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
+  const state: {
+    active: boolean;
+    last: Diagnostic;
+    attempts: number;
+    successes: number;
+    fallbacks: number;
+    endedEpoch?: number;
+  } = {
+    active: false,
+    last: { event: 'installed' },
+    attempts: 0,
+    successes: 0,
+    fallbacks: 0,
+  };
+  let cancelActive: ((reason: string) => void) | undefined;
+  let output: Output | undefined;
+  const nativeGraphs = new WeakMap<HTMLVideoElement, NativeGraph>();
+  const onAudioSource = ({
+    detail,
+  }: DocumentEventMap['peard:audio-source-created']) => {
+    if (
+      !(detail.mediaElement instanceof HTMLVideoElement) ||
+      nativeGraphs.has(detail.mediaElement)
+    )
+      return;
+    try {
+      nativeGraphs.set(
+        detail.mediaElement,
+        prepareNativeGraph(detail.audioContext, detail.audioSource),
+      );
+    } catch (error) {
+      console.warn('[gapless-playback] Native audio setup failed', error);
+    }
+  };
+  document.addEventListener('peard:audio-source-created', onAudioSource);
+  function makeOutput(video: HTMLVideoElement, ctx: AudioContext) {
+    const graph = nativeGraphs.get(video);
+    if (!graph || graph.context !== ctx || ctx.state === 'closed')
+      throw Error('Native audio graph unavailable');
+    const master = ctx.createGain();
+    master.connect(graph.bus);
+    let released = false;
+    let target: string | undefined;
+    const result: Output = {
+      ctx,
+      video,
+      master,
+      delay: graph.delay,
+      gate: graph.gate,
+      internalSeek: false,
+      setTrack(id: string) {
+        target = id;
+      },
+      refresh() {
+        result.update();
+      },
+      update() {
+        if (!released) master.gain.value = video.muted ? 0 : video.volume;
+      },
+      release() {
+        if (released) return;
+        released = true;
+        clearInterval(watch);
+        master.gain.value = 0;
+        master.disconnect();
+        graph.gate.gain.cancelScheduledValues(ctx.currentTime);
+        graph.gate.gain.setValueAtTime(1, ctx.currentTime);
+        graph.delay.delayTime.value = 0;
+        for (const type of ['volumechange', 'seeking', 'pause'])
+          video.removeEventListener(type, onControl);
+        if (output === result) output = undefined;
+      },
+    };
+    function onControl(event: Event) {
+      if (event.type === 'volumechange') result.update();
+      else if (event.type === 'seeking' && !result.internalSeek) {
+        cancelActive?.('manual seek');
+        result.release();
+      } else if (event.type === 'pause' && !video.ended && !state.active)
+        result.release();
+    }
+    for (const type of ['volumechange', 'seeking', 'pause'])
+      video.addEventListener(type, onControl);
+    const watch = setInterval(() => {
+      const p = document.querySelector<GaplessPlayer>('#movie_player');
+      if (
+        p?.querySelector('video') !== video ||
+        p?.classList.contains('ad-showing')
+      ) {
+        cancelActive?.('native player changed');
+        result.release();
+        return;
+      }
+      const id = p.getVideoData?.()?.video_id;
+      if (!state.active && id && target && id !== target) {
+        result.release();
+        return;
+      }
+      result.refresh();
+    }, 80);
+    result.refresh();
+    return result;
+  }
+
+  let lastVideo: string | undefined;
+  let lastPosition = 0;
+  let attemptedNext: string | undefined;
+  const launcher = setInterval(() => {
+    if (
+      output &&
+      (output.video !== document.querySelector('#movie_player video') ||
+        output.ctx.state === 'closed')
+    )
+      output.release();
+    if (isBlocked()) {
+      cancelActive?.('another transition plugin is enabled');
+      output?.release();
+      return;
+    }
+    if (state.active) return;
+    const p = document.querySelector<GaplessPlayer>('#movie_player');
+    const video = p?.querySelector('video');
+    const info = p?.getVideoData?.();
+    const position = p?.getCurrentTime?.() ?? 0;
+    if (info?.video_id !== lastVideo || position + 10 < lastPosition)
+      attemptedNext = undefined;
+    lastVideo = info?.video_id;
+    lastPosition = position;
+    if (
+      !p ||
+      !info?.video_id ||
+      !video ||
+      video.paused ||
+      video.muted ||
+      video.playbackRate !== 1 ||
+      typeof p.preloadVideoByPlayerVars !== 'function' ||
+      p?.classList.contains('ad-showing')
+    )
+      return;
+    if (!nativeGraphs.has(video)) return;
+    const remaining = p.getDuration?.() - position;
+    if (!(remaining > 10 && remaining <= 44)) return;
+    const queue = document.querySelector<QueueView>('#queue')?.queue;
+    const rows = (queue?.getItems?.() ?? []).map(
+      (row) =>
+        row.playlistPanelVideoRenderer ??
+        row.playlistPanelVideoWrapperRenderer?.primaryRenderer
+          ?.playlistPanelVideoRenderer,
+    );
+    const index = rows.findIndex(
+      (row) => row?.selected && row.videoId === info.video_id,
+    );
+    const next = index < 0 ? null : rows[index + 1];
+    if (
+      !next?.videoId ||
+      next.videoId === info.video_id ||
+      next.videoId === attemptedNext
+    )
+      return;
+    attemptedNext = next.videoId;
+    state.active = true;
+    state.endedEpoch = undefined;
+    state.attempts++;
+    state.last = { event: 'armed' };
+    try {
+      arm({ p, queue, video, currentId: info.video_id, next, index });
+    } catch {
+      state.active = false;
+      state.fallbacks++;
+      state.last = { event: 'fallback', reason: 'setup failed' };
+    }
+  }, 350);
+
+  function arm(selected: Selection) {
+    const { p, queue, video, currentId, next, index } = selected;
+    const t0 = performance.now();
+    const time = () => Math.round(performance.now() - t0);
+    const audio = new Set([249, 250, 251]);
+    const maxPrefixBytes = MAX_PREFIX_BYTES;
+    let preload: number | undefined,
+      ended: number | undefined,
+      boundary: number | undefined;
+    let adSeen = false,
+      preloadAd = false;
+    let continuationStarted = false,
+      nextQueueCheck = 0;
+    let continuationController: AbortController | undefined;
+    let first: { bytes: Uint8Array<ArrayBuffer>; itag: number } | undefined;
+    let clip: AudioBuffer | undefined,
+      source: AudioBufferSourceNode | undefined,
+      gain: GainNode | undefined;
+    let bridgeAt = 0;
+    let decodedBytes = 0,
+      decoding = false,
+      retriedDecode = false;
+    const parts = new Map<number, Uint8Array<ArrayBuffer>>();
+    let seekAt: number | undefined;
+    let seekDone = false,
+      terminal = false;
+    let waveformHandoff = false,
+      ownSeek = false,
+      closing = false;
+    let stable = 0,
+      sampleRate = 6000,
+      stride = 1;
+    let reference = new Float32Array();
+    let analysis: { nativeSplitter: ChannelSplitterNode } | undefined;
+    let monitor: ScriptProcessorNode | undefined,
+      splitter: ChannelSplitterNode | undefined;
+    let merger: ChannelMergerNode | undefined,
+      mutedSink: GainNode | undefined,
+      bridgeGate: GainNode | undefined;
+    let switchAt: number | undefined;
+    let lastAdjust = -Infinity,
+      corrections = 0;
+    const events: Diagnostic[] = [];
+    if (output && output.video !== video) output.release();
+    const usingOutput = !!output;
+    const ctx = nativeGraphs.get(video)!.context;
+    ctx.resume().catch(() => {});
+    let bridging = false;
+    const readers = new Set<ReadableStreamDefaultReader<Uint8Array>>();
+    const xhrListeners = new Map<XMLHttpRequest, () => void>();
+    const label = (id: string | undefined) =>
+      id === currentId ? 'current' : id === next.videoId ? 'next' : 'other';
+    function add(event: string, data?: Record<string, unknown>) {
+      if (
+        [
+          'ready',
+          'bridge-start',
+          'native-handoff',
+          'fallback',
+          'extension-response',
+        ].includes(event)
+      ) {
+        const item = { event, epoch: Date.now(), ...data };
+        events.push(item);
+        state.last = { ...item, events: events.slice(-7) };
+        console.info('[gapless-playback]', event, data ?? '');
+      }
+    }
+
+    async function retain(header: MediaRange) {
+      if (
+        !header.chunks.length ||
+        !audio.has(header.itag) ||
+        terminal ||
+        source ||
+        ended != null ||
+        !Number.isSafeInteger(header.byteStart) ||
+        header.byteStart + header.size > maxPrefixBytes
+      )
+        return;
+      const bytes = new Uint8Array(header.size);
+      let offset = 0;
+      for (const chunk of header.chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.length;
+      }
+      if (header.byteStart === 0) {
+        if (
+          bytes[0] !== 0x1a ||
+          bytes[1] !== 0x45 ||
+          bytes[2] !== 0xdf ||
+          bytes[3] !== 0xa3
+        )
+          return;
+        first ??= { bytes, itag: header.itag };
+        return;
+      }
+      if (
+        !first ||
+        first.itag !== header.itag ||
+        header.byteStart < first.bytes.length
+      )
+        return;
+      if (parts.size >= 64) return;
+      parts.set(header.byteStart, bytes);
+      await decodeContiguous();
+    }
+
+    async function decodeContiguous() {
+      if (decoding || !first || terminal || ended != null) return;
+      const chunks = [first.bytes];
+      let length = first.bytes.length;
+      while (parts.has(length) && parts.get(length)!.length > 0) {
+        const chunk = parts.get(length)!;
+        chunks.push(chunk);
+        length += chunk.length;
+      }
+      if (
+        chunks.length < 2 ||
+        length <= decodedBytes ||
+        length > maxPrefixBytes
+      )
+        return;
+      decodedBytes = length;
+      decoding = true;
+      const joined = new Uint8Array(length);
+      let pos = 0;
+      for (const chunk of chunks) {
+        joined.set(chunk, pos);
+        pos += chunk.length;
+      }
+      try {
+        const result = await ctx.decodeAudioData(joined.buffer);
+        if (
+          !terminal &&
+          ended == null &&
+          result.duration >= 6 &&
+          result.duration <= 27 &&
+          result.duration > (clip?.duration ?? 0)
+        ) {
+          clip = result;
+          add('ready', { seconds: result.duration });
+        }
+      } catch {
+        // A byte range can end inside a Cluster. Retry at the last Cluster boundary.
+        if (!retriedDecode) {
+          retriedDecode = true;
+          const complete = new Uint8Array(length);
+          let offset = 0;
+          for (const chunk of chunks) {
+            complete.set(chunk, offset);
+            offset += chunk.length;
+          }
+          let cut = 0;
+          for (let i = complete.length - 5; i >= first.bytes.length; i--) {
+            if (
+              complete[i] === 0x1f &&
+              complete[i + 1] === 0x43 &&
+              complete[i + 2] === 0xb6 &&
+              complete[i + 3] === 0x75
+            ) {
+              cut = i;
+              break;
+            }
+          }
+          if (cut) {
+            try {
+              const result = await ctx.decodeAudioData(
+                complete.slice(0, cut).buffer,
+              );
+              if (
+                !terminal &&
+                ended == null &&
+                result.duration >= 6 &&
+                result.duration <= 27
+              ) {
+                clip = result;
+                add('ready', { seconds: result.duration });
+              }
+            } catch {}
+          }
+        }
+      } finally {
+        decoding = false;
+        if (parts.has(length)) decodeContiguous().catch(() => {});
+      }
+    }
+
+    async function requestContinuation(
+      request: CapturedRequest | undefined,
+      header: MediaRange,
+    ) {
+      if (
+        !request ||
+        !first ||
+        continuationStarted ||
+        terminal ||
+        source ||
+        preloadAd
+      )
+        return;
+      const url = new URL(request.url);
+      const range = /^0-(\d+)$/.exec(url.searchParams.get('range') ?? '');
+      const from = first.bytes.length;
+      if (
+        !range ||
+        Number(range[1]) + 1 !== from ||
+        url.searchParams.get('itag') !== String(first.itag) ||
+        header.size !== from ||
+        header.byteStart !== 0 ||
+        from < 4096 ||
+        from > 140000
+      )
+        return;
+      const total = Number(url.searchParams.get('clen'));
+      const upperBound =
+        Number.isSafeInteger(total) && total > 0
+          ? total - 1
+          : maxPrefixBytes - 1;
+      const to = Math.min(
+        upperBound,
+        maxPrefixBytes - 1,
+        from + Math.max(76000, Math.round(from * 2.1)) - 1,
+      );
+      if (to < from) return;
+      continuationStarted = true;
+      const body = await request.body;
+      if (
+        terminal ||
+        ended != null ||
+        (request.init?.method === 'POST' && !body)
+      )
+        return;
+      url.searchParams.set('range', from + '-' + to);
+      const rn = url.searchParams.get('rn');
+      if (rn != null && /^\d+$/.test(rn))
+        url.searchParams.set('rn', String(Number(rn) + 1));
+      try {
+        continuationController = new AbortController();
+        const response = await rawFetch.call(window, url.href, {
+          ...request.init,
+          ...(body ? { body } : {}),
+          signal: continuationController.signal,
+        });
+        add('extension-response', { status: response.status });
+        if (response.ok)
+          await observeFetch(response, 'cdn', { continuation: true, from, to });
+      } catch {}
+    }
+
+    function parser(request?: MediaRequest) {
+      const consume = new UmpParser(next.videoId, (header) => {
+        if (terminal || ended != null) return;
+        const continuation =
+          request && 'continuation' in request ? request : undefined;
+        if (
+          continuation
+            ? header.byteStart >= continuation.from &&
+              header.byteStart + header.size <= continuation.to + 1
+            : header.byteStart === 0
+        ) {
+          retain(header)
+            .then(() => {
+              if (!continuation)
+                requestContinuation(
+                  request as CapturedRequest | undefined,
+                  header,
+                ).catch(() => {});
+            })
+            .catch(() => {});
+        }
+      });
+      return (chunk: Uint8Array) => consume.feed(chunk);
+    }
+
+    function route(input: RequestInfo | URL) {
+      try {
+        const url = new URL(
+          typeof input === 'string' || input instanceof URL
+            ? input
+            : input?.url,
+          location.href,
+        );
+        if (
+          url.hostname.endsWith('.googlevideo.com') &&
+          url.pathname === '/videoplayback'
+        )
+          return 'cdn';
+        if (
+          url.hostname === location.hostname &&
+          url.pathname === '/youtubei/v1/player'
+        )
+          return 'player';
+      } catch {}
+      return null;
+    }
+
+    function playerResponse(value: unknown) {
+      if (!value || typeof value !== 'object') return;
+      const response = value as {
+        videoDetails?: { videoId?: string };
+        playerAds?: unknown;
+        adPlacements?: unknown;
+      };
+      if (
+        response.videoDetails?.videoId === next.videoId &&
+        ((Array.isArray(response.playerAds) && response.playerAds.length) ||
+          (Array.isArray(response.adPlacements) &&
+            response.adPlacements.length))
+      )
+        preloadAd = true;
+    }
+
+    async function observeFetch(
+      response: Response,
+      kind: 'cdn' | 'player',
+      request?: MediaRequest,
+    ) {
+      if (kind === 'player') {
+        const value: unknown = await response.clone().json();
+        playerResponse(value);
+        return;
+      }
+      if (!response.ok) return;
+      if (!response.headers.get('content-type')?.includes('ump')) return;
+      const reader = response.clone().body?.getReader();
+      if (!reader) return;
+      readers.add(reader);
+      const consume = parser(request);
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          consume(value);
+        }
+      } finally {
+        readers.delete(reader);
+        reader.cancel().catch(() => {});
+      }
+    }
+
+    const rawFetch = window.fetch;
+    const fetchWrapper: typeof fetch = function (input, init) {
+      if (terminal) return rawFetch.call(window, input, init);
+      const kind = route(input);
+      let request: CapturedRequest | undefined;
+      if (
+        kind === 'cdn' &&
+        !continuationStarted &&
+        preload != null &&
+        label(p.getVideoData?.()?.video_id) === 'current'
+      ) {
+        const req = input instanceof Request ? input : null;
+        const body = init?.body;
+        let bodyCopy: BodyInit | Promise<BodyInit | undefined> | undefined;
+        if (body instanceof ArrayBuffer)
+          bodyCopy = new Uint8Array(body.slice(0));
+        else if (ArrayBuffer.isView(body))
+          bodyCopy = new Uint8Array(
+            body.buffer,
+            body.byteOffset,
+            body.byteLength,
+          ).slice();
+        else if (body instanceof Blob)
+          bodyCopy = body.arrayBuffer().then(
+            (a) => new Uint8Array(a),
+            () => undefined,
+          );
+        else if (!body && req?.body && req.method === 'POST') {
+          try {
+            bodyCopy = req
+              .clone()
+              .arrayBuffer()
+              .then(
+                (a) => new Uint8Array(a),
+                () => undefined,
+              );
+          } catch {}
+        }
+        request = {
+          url:
+            typeof input === 'string'
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url,
+          init: req
+            ? {
+                method: req.method,
+                headers: req.headers,
+                credentials: req.credentials,
+                ...init,
+              }
+            : init,
+          body: bodyCopy,
+          bodyType:
+            body?.constructor?.name ?? (req?.body ? 'Request body' : 'none'),
+        };
+      }
+      const promise = rawFetch.call(window, input, init);
+      if (kind === 'player' || (kind === 'cdn' && request))
+        promise.then(
+          (response) => {
+            observeFetch(response, kind, request).catch(() => {});
+          },
+          () => {
+            add(kind + '-failed');
+          },
+        );
+      return promise;
+    };
+    // oxlint-disable-next-line typescript/unbound-method -- Applied to each requesting XHR via call().
+    const rawOpen = XMLHttpRequest.prototype.open;
+    const openWrapper: XMLHttpRequest['open'] = function (
+      this: XMLHttpRequest,
+      method: string,
+      url: string | URL,
+      async: boolean = true,
+      username?: string | null,
+      password?: string | null,
+    ) {
+      const old = xhrListeners.get(this);
+      if (old) this.removeEventListener('loadend', old);
+      rawOpen.call(this, method, url, async, username, password);
+      if (terminal) return;
+      const kind = route(url);
+      if (kind === 'player') {
+        const onEnd = () => {
+          xhrListeners.delete(this);
+          try {
+            if (kind === 'player') {
+              const value: unknown =
+                this.responseType === 'json'
+                  ? this.response
+                  : JSON.parse(this.responseText);
+              playerResponse(value);
+            }
+          } catch {}
+        };
+        xhrListeners.set(this, onEnd);
+        this.addEventListener('loadend', onEnd, { once: true });
+      }
+    };
+
+    const eventNames = ['ended', 'pause', 'seeking', 'ratechange'];
+    const sample = (data: Float32Array) => downsample(data, stride);
+    const match = (probe: Float32Array, near: number) =>
+      matchWaveform(reference, probe, near, sampleRate);
+
+    function compare({ inputBuffer }: AudioProcessingEvent) {
+      if (
+        terminal ||
+        closing ||
+        !output ||
+        !clip ||
+        !bridgeGate ||
+        video.paused ||
+        video.seeking ||
+        ctx.currentTime - lastAdjust < 0.3
+      )
+        return;
+      const near = ctx.currentTime - bridgeAt;
+      const a = match(sample(inputBuffer.getChannelData(0)), near);
+      const b = match(sample(inputBuffer.getChannelData(1)), near);
+      if (!a || !b) {
+        stable = 0;
+        return;
+      }
+      const delta = (b.at - a.at) / sampleRate;
+      if (Math.abs(delta) < 0.0015) {
+        if (++stable < 24 || near < 5 || near + 0.22 >= clip.duration) return;
+        switchAt = ctx.currentTime + 0.075;
+        bridgeGate.gain.setValueAtTime(0, switchAt);
+        output.gate.gain.setValueAtTime(1, switchAt);
+        waveformHandoff = true;
+        closing = true;
+        state.successes++;
+        add('native-handoff', {
+          differenceMs: Math.round(delta * 10000) / 10,
+          handoffEpoch: Date.now() + 75,
+          quality: Math.round(Math.min(a.quality, b.quality) * 100),
+        });
+        return;
+      }
+      stable = 0;
+      if (++corrections > 10) return;
+      const requestedDelay = output.delay.delayTime.value + delta;
+      if (requestedDelay >= 0 && requestedDelay < 1) {
+        output.delay.delayTime.value = requestedDelay;
+        lastAdjust = ctx.currentTime;
+      } else if (delta < 0 && near + 1 < clip.duration) {
+        output.internalSeek = true;
+        ownSeek = true;
+        seekAt = time();
+        seekDone = false;
+        output.delay.delayTime.value = 0;
+        video.currentTime += -delta + 0.38;
+        lastAdjust = ctx.currentTime + 0.15;
+      }
+    }
+
+    function alignNative() {
+      if (
+        !output ||
+        !clip ||
+        !source ||
+        closing ||
+        terminal ||
+        video.paused ||
+        video.seeking ||
+        video.readyState < 3
+      )
+        return;
+      const near = ctx.currentTime - bridgeAt;
+      // Drain the previous song's delayed tail before changing the native delay.
+      if (near < 0.1) return;
+      if (seekAt == null && near + 0.8 < clip.duration) {
+        output.internalSeek = true;
+        ownSeek = true;
+        seekAt = time();
+        output.delay.delayTime.value = 0;
+        video.currentTime += near - p.getCurrentTime() + 0.38;
+        return;
+      }
+      if (monitor || (!seekDone && time() - (seekAt ?? 0) <= 600)) return;
+      output.refresh();
+      splitter = ctx.createChannelSplitter(2);
+      const nativeSplitter = ctx.createChannelSplitter(2);
+      merger = ctx.createChannelMerger(2);
+      source.connect(splitter).connect(merger, 0, 0);
+      output.delay.connect(nativeSplitter).connect(merger, 0, 1);
+      monitor = ctx.createScriptProcessor(2048, 2, 1);
+      mutedSink = ctx.createGain();
+      mutedSink.gain.value = 0;
+      merger.connect(monitor).connect(mutedSink).connect(ctx.destination);
+      monitor.onaudioprocess = compare;
+      analysis = { nativeSplitter };
+    }
+
+    function startBridge() {
+      const nextStillQueued = (queue?.getItems?.() ?? [])[index + 1];
+      const queuedId = (
+        nextStillQueued?.playlistPanelVideoRenderer ??
+        nextStillQueued?.playlistPanelVideoWrapperRenderer?.primaryRenderer
+          ?.playlistPanelVideoRenderer
+      )?.videoId;
+      if (
+        source ||
+        terminal ||
+        !clip ||
+        clip.duration < 7 ||
+        ctx.state !== 'running' ||
+        video.muted ||
+        adSeen ||
+        preloadAd ||
+        queuedId !== next.videoId
+      ) {
+        add('bridge-skipped', {
+          decoded: clip?.duration ?? 0,
+          context: ctx.state,
+          preloadAd,
+        });
+        return;
+      }
+      if (!output) {
+        output = makeOutput(video, ctx);
+      }
+      output.setTrack(next.videoId);
+      gain = output.master;
+      source = ctx.createBufferSource();
+      source.buffer = clip;
+      source.playbackRate.value = 1;
+      bridgeGate = ctx.createGain();
+      source.connect(bridgeGate).connect(gain);
+      stride = Math.max(1, Math.round(clip.sampleRate / 6000));
+      sampleRate = ctx.sampleRate / stride;
+      reference = sample(clip.getChannelData(0));
+      const tail = usingOutput ? output.delay.delayTime.value : 0;
+      bridgeAt = ctx.currentTime + tail;
+      output.gate.gain.cancelScheduledValues(ctx.currentTime);
+      output.gate.gain.setValueAtTime(0, bridgeAt);
+      source.onended = () => {
+        if (!terminal && !waveformHandoff)
+          stop('prefix exhausted before waveform match');
+      };
+      bridging = true;
+      source.start(bridgeAt);
+      state.endedEpoch = Date.now() + Math.round(tail * 1000);
+      add('bridge-start', { seconds: clip.duration });
+    }
+
+    const onMedia = ({ type }: Event) => {
+      const track = label(p.getVideoData?.()?.video_id);
+      if (type === 'seeking' && !ownSeek) {
+        stop('seeked');
+        return;
+      }
+      if (type === 'ratechange' && video.playbackRate !== 1) {
+        stop('playback rate changed');
+        return;
+      }
+      if (
+        type === 'pause' &&
+        track === 'current' &&
+        !video.ended &&
+        !video.seeking
+      ) {
+        stop('paused');
+        return;
+      }
+      if (type === 'ended' && track === 'current' && ended == null) {
+        ended = time();
+        try {
+          startBridge();
+        } catch {
+          stop('bridge could not start');
+        }
+      } else if (
+        type === 'pause' &&
+        track === 'next' &&
+        bridging &&
+        seekDone &&
+        !video.seeking &&
+        !ownSeek
+      ) {
+        stop('paused');
+      }
+    };
+    const onSeeked = () => {
+      if (seekAt != null) seekDone = true;
+      ownSeek = false;
+      if (output) output.internalSeek = false;
+    };
+    const onVolume = () => {
+      output?.update();
+    };
+
+    function stop(reason: string) {
+      if (terminal) return;
+      terminal = true;
+      if (!waveformHandoff) {
+        state.fallbacks++;
+        add('fallback', { reason });
+      }
+
+      try {
+        source?.stop();
+      } catch {}
+      if (!waveformHandoff && output) output.release();
+      continuationController?.abort();
+      clearInterval(timer);
+      for (const name of eventNames)
+        video.removeEventListener(name, onMedia, name === 'ended');
+      video.removeEventListener('seeked', onSeeked);
+      video.removeEventListener('volumechange', onVolume);
+      if (monitor) monitor.onaudioprocess = null;
+      try {
+        source?.disconnect();
+        bridgeGate?.disconnect();
+        monitor?.disconnect();
+        splitter?.disconnect();
+        merger?.disconnect();
+        mutedSink?.disconnect();
+        if (analysis && output)
+          output.delay.disconnect(analysis.nativeSplitter);
+        analysis?.nativeSplitter.disconnect();
+      } catch {}
+      // Pear owns this AudioContext; never close it during patch cleanup.
+      first = undefined;
+      clip = undefined;
+      parts.clear();
+      if (window.fetch === fetchWrapper) window.fetch = rawFetch;
+      if (XMLHttpRequest.prototype.open === openWrapper)
+        XMLHttpRequest.prototype.open = rawOpen;
+      for (const [xhr, listener] of xhrListeners)
+        xhr.removeEventListener('loadend', listener);
+      xhrListeners.clear();
+      for (const reader of readers) reader.cancel().catch(() => {});
+      readers.clear();
+      state.active = false;
+      cancelActive = undefined;
+    }
+
+    window.fetch = fetchWrapper;
+    XMLHttpRequest.prototype.open = openWrapper;
+    // Observe the end before the player's normal target listeners advance the
+    // queue and change the per-song ID used to validate this prepared prefix.
+    for (const name of eventNames)
+      video.addEventListener(name, onMedia, name === 'ended');
+    video.addEventListener('seeked', onSeeked);
+    video.addEventListener('volumechange', onVolume);
+    const timer = setInterval(() => {
+      const track = label(p.getVideoData?.()?.video_id);
+      const remaining = p.getDuration() - p.getCurrentTime();
+      adSeen ||= p?.classList.contains('ad-showing');
+      if (track === 'next' && boundary == null) boundary = time();
+      if (adSeen || p.querySelector('video') !== video) {
+        stop('native player changed');
+        output?.release();
+        return;
+      }
+      if (output) output.refresh();
+      if (switchAt != null && ctx.currentTime >= switchAt + 0.12) {
+        stop('waveform transition complete');
+        return;
+      }
+      if (track === 'other' && p.getVideoData?.()?.video_id) {
+        stop('queue changed');
+        output?.release();
+        return;
+      }
+      if (!ended && track === 'current' && time() >= nextQueueCheck) {
+        nextQueueCheck = time() + 200;
+        const activeQueue = (queue?.getItems?.() ?? [])[index + 1];
+        const actualNext = (
+          activeQueue?.playlistPanelVideoRenderer ??
+          activeQueue?.playlistPanelVideoWrapperRenderer?.primaryRenderer
+            ?.playlistPanelVideoRenderer
+        )?.videoId;
+        if (actualNext !== next.videoId) {
+          stop('next item changed');
+          return;
+        }
+      }
+
+      if (bridging && ctx.state !== 'running') {
+        stop('audio context stopped');
+        return;
+      }
+      if (bridging && !closing && track === 'next') alignNative();
+      if (
+        preload == null &&
+        track === 'current' &&
+        remaining > 10 &&
+        remaining <= 42
+      ) {
+        const endpoint = next.navigationEndpoint?.watchEndpoint;
+        const vars: {
+          video_id: string;
+          start: number;
+          external_list: boolean;
+          list?: string;
+          player_params?: string;
+        } = { video_id: next.videoId, start: 0, external_list: true };
+        if (endpoint?.playlistId) vars.list = endpoint.playlistId;
+        if (endpoint?.playerParams) vars.player_params = endpoint.playerParams;
+        preload = time();
+        try {
+          p.preloadVideoByPlayerVars(vars);
+        } catch {
+          stop('preload unavailable');
+        }
+      }
+      if (boundary != null && !bridging) stop('normal playback resumed');
+      else if (time() > 150000 && !waveformHandoff)
+        stop('transition timed out');
+    }, 28);
+    cancelActive = stop;
+  }
+
+  return {
+    status: () => ({
+      active: state.active,
+      attempts: state.attempts,
+      successes: state.successes,
+      fallbacks: state.fallbacks,
+      ...state.last,
+    }),
+    stop: () => {
+      clearInterval(launcher);
+      document.removeEventListener('peard:audio-source-created', onAudioSource);
+      cancelActive?.('disabled');
+      output?.release();
+    },
+  };
+}

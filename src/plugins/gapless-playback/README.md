@@ -1,0 +1,60 @@
+# Gapless Playback [Beta]
+
+An opt-in, restart-required plugin for **natural** queue advances. It preloads a
+short WebM/Opus prefix of the next queued song, plays it when the current media
+ends, then hands off to the normal player after matching the actual waveforms.
+It does not overlap songs, fade them, reorder playlists, or implement manual-skip
+transitions. Unsupported transitions retain normal playback.
+
+## Audio integration
+
+The renderer emits `peard:audio-source-created` synchronously before connecting
+its `MediaElementAudioSourceNode` to the default output. The plugin registers in
+`start`, preserving the application's context and source identities. Only that
+source's connection methods are forwarded through a delay/gain/bus, so the
+prefix and native audio share downstream audio-plugin connections. Global
+`AudioContext` prototypes are not replaced. No capture stream or second playback
+context is created, and the application's context is never closed by cleanup.
+
+Handoff requires 24 matching analysis windows, an offset below 1.5 ms, and at
+least five seconds of prefix playback. Both gain gates are scheduled on the same
+audio clock. The previous track's delayed tail drains before changing the next
+track's native delay. Temporary sources, analysis nodes and network observers are
+released after handoff. Disabling restores unity native gain and zero delay; the
+transparent per-source routing remains until the requested restart.
+
+## Supported transport and fallbacks
+
+- The next item must be identifiable in the loaded queue by the playing video ID.
+- The active player's `preloadVideoByPlayerVars` and its matching UMP WebM/Opus
+  response (itags 249/250/251) must be available. These are undocumented APIs.
+- A bounded continuation uses the same authorized request context and at most
+  360,000 prefix bytes. No independent stream extraction or new credentials are
+  introduced. URLs, request bodies and media bytes are not logged or persisted.
+- Ads, missing/unsupported data, a changed next item, manual seek/skip, playback
+  rate changes, a replaced media element, or failed alignment return to the
+  normal player. Crossfade being enabled prevents this plugin from taking over.
+- If YouTube Music advances without a media `ended` event (including native
+  gapless playback), its existing transition is left alone. A replaced video
+  needs a new core audio-source event before it can be used again.
+
+The analyzer currently uses `ScriptProcessorNode`, which is deprecated but
+supported. Long-running sessions, background throttling, output-device changes,
+other audio-plugin combinations and additional live transport formats need more
+coverage. This is not a universal/sample-perfect gapless guarantee.
+
+## Tests
+
+With dependencies and Electron installed, using Node 24:
+
+```sh
+pnpm exec playwright test tests/gapless.unit.test.ts tests/gapless.electron.test.ts --workers=1
+```
+
+These tests use an isolated, hidden, muted Electron fixture, generated WAV and
+Opus audio, and fabricated responses. They cover UMP fragmentation and bounds,
+track/header isolation, waveform matching and silence rejection, real Web Audio
+routing, cancellation/restoration, and two consecutive natural handoffs. They do
+not contact YouTube, log into an account, or read the installed app's profile.
+Live-account and long-term listening validation of this source port is still
+required; successful tests of an earlier local prototype do not establish that.
