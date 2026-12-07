@@ -21,7 +21,7 @@
   "main": {
     "console": {
       "did-finish-load": {
-        "dev-tools": "הטעינה הסתיימה. הכלים לפמתחים נפתחו"
+        "dev-tools": "הטעינה הסתיימה. הכלים למפתחים נפתחו"
       },
       "i18n": {
         "loaded": "i18n נטען"
@@ -36,7 +36,7 @@
         "details": "שגיאה ללא תגובה\n{{error}}"
       },
       "when-ready": {
-        "clearing-cache-after-20s": "מוחק קבצי מתמון"
+        "clearing-cache-after-20s": "מטמון היישום מתנקה"
       },
       "window": {
         "tried-to-render-offscreen": "ווינדוס ניסה להציג תוכן מחוץ למסך, גודל חלון={{windowSize}}, גודל מסך={{displaySize}}, מיקום={{position}}"
@@ -51,43 +51,43 @@
       "need-to-restart": {
         "buttons": {
           "later": "אחר כך",
-          "restart-now": "מתחיל את התוכנה מחדש עכשיו"
+          "restart-now": "פתיחה מחדש כעת"
         },
-        "detail": "\"{{pluginName}}\" מצריך אתחול",
+        "detail": "יש לפתוח את היישום מחדש לצורך החלת השינויים בתוסף „{{pluginName}}”",
         "message": "\"{{pluginName}}\" דורש אתחול",
-        "title": "נדרשת הפעלה מחדש"
+        "title": "נדרשת פתיחה מחדש"
       },
       "unresponsive": {
         "buttons": {
           "quit": "יציאה",
-          "relaunch": "הפעל מחדש",
-          "wait": "המתן"
+          "relaunch": "פתיחה מחדש",
+          "wait": "נא להמתין"
         },
-        "detail": "אנו מצטערים על אי הנוחות! אנא בחר מה לעשות:",
-        "message": "האפליקציה אינה מגיבה",
+        "detail": "אנו מצטערים על אי הנוחות! נא לבחור מה לעשות:",
+        "message": "היישום לא מגיב",
         "title": "החלון אינו מגיב"
       },
       "update-available": {
         "buttons": {
-          "disable": "בטל עדכונים",
+          "disable": "השבתת עדכונים",
           "download": "הורדה",
-          "ok": "אוקיי"
+          "ok": "אישור"
         },
         "detail": "גרסה חדשה זמינה, ניתן להוריד אותה ב-{{downloadLink}}",
-        "message": "גירסה חדשה זמינה כעת",
+        "message": "גרסה חדשה זמינה כעת",
         "title": "קיים עדכון חדש"
       }
     },
     "menu": {
-      "about": "אודות",
+      "about": "על אודות",
       "navigation": {
         "label": "ניווט",
         "submenu": {
-          "copy-current-url": "העתק את כתובת ה-URL",
-          "go-back": "חזור אחורה",
-          "go-forward": "לך קדימה",
+          "copy-current-url": "העתקת הכתובת הנוכחית",
+          "go-back": "אחורה",
+          "go-forward": "קדימה",
           "quit": "יציאה",
-          "restart": "הפעל מחדש את היישום"
+          "restart": "פתיחת היישום מחדש"
         }
       },
       "options": {
@@ -96,20 +96,20 @@
           "advanced-options": {
             "label": "אפשרויות מתקדמות",
             "submenu": {
-              "auto-reset-app-cache": "אפס את מטמון האפליקציה כאשר האפליקציה מתחילה",
+              "auto-reset-app-cache": "איפוס המטמון בעת פתיחת היישום",
               "disable-hardware-acceleration": "השבת האצת החומרה",
               "edit-config-json": "ערוך את config.json",
               "override-user-agent": "עוקף את סוכן המשתמש",
               "restart-on-config-changes": "הפעל מחדש בשינויי תצורה",
               "set-proxy": {
-                "label": "הגדר שרת proxy",
+                "label": "הגדרת שרת מתווך",
                 "prompt": {
-                  "label": "הזן כתובת פרוקסי: (להשאיר ריק כדי להשבית)",
+                  "label": "נא להקליד כתובת מתווך: (להשאיר ריק כדי להשבית)",
                   "placeholder": "דוגמה: SOCKS5://127.0.0.1:9999",
-                  "title": "הגדר שרת proxy"
+                  "title": "הגדרת מתווך"
                 }
               },
-              "toggle-dev-tools": "שנה את מצב כלי המפתחים"
+              "toggle-dev-tools": "הפעלת/כיבוי כלים למפתחים"
             }
           },
           "always-on-top": "השאר מקדימה",
@@ -119,19 +119,19 @@
               "message": "התפריט יוסתר בהפעלה הבאה, השתמש ב-[Alt] כדי להציג אותו (או סמן את [`] אם אתה משתמש בתפריט בתוך האפליקציה)",
               "title": "הסתר תפריט מופעל"
             },
-            "label": "הסתר את התפריט"
+            "label": "הסתרת התפריט"
           },
           "language": {
             "dialog": {
-              "message": "השפה תשתנה לאחר הפעלת היישום מחדש",
-              "title": "השפה שונתה"
+              "message": "השפה תשתנה לאחר פתיחת היישום מחדש",
+              "title": "השפה השתנתה"
             },
             "label": "שפה",
             "submenu": {
-              "to-help-translate": "רוצים לעזור לתרגם? לחץ כאן"
+              "to-help-translate": "רוצה לעזור בתרגום? נא ללחוץ כאן"
             }
           },
-          "resume-on-start": "המשך את השיר האחרון עם הפעלת האפליקציה",
+          "resume-on-start": "השמעת המשך השיר האחרון עם הפעלת היישום",
           "single-instance-lock": "נעילת מופע יחיד",
           "start-at-login": "התחל בכניסה",
           "starting-page": {
@@ -186,11 +186,11 @@
       },
       "plugins": {
         "enabled": "מופעל",
-        "label": "פלאגינים",
+        "label": "תוספים",
         "new": "חדש"
       },
       "view": {
-        "label": "צפה",
+        "label": "תצוגה",
         "submenu": {
           "force-reload": "התחל מחדש בכוח",
           "reload": "רענון",
@@ -352,26 +352,26 @@
       "name": "דוחס ומצפין קול"
     },
     "auth-proxy-adapter": {
-      "description": "תמיכה בשימוש בשירותי פרוקסי אימות",
+      "description": "תמיכה בשימוש בשירותי מתווך לאימות",
       "menu": {
-        "disable": "השבת מתאם פרוקסי",
-        "enable": "הפעל מתאם פרוקסי",
+        "disable": "השבתת מתאם מתווך",
+        "enable": "הפעלת מתאם מתווך",
         "hostname": {
-          "label": "שם שרת מאחסן"
+          "label": "שם מארח"
         },
         "port": {
-          "label": "פורט"
+          "label": "פתחה"
         }
       },
-      "name": "מתאם זיהוי פרוקסי",
+      "name": "מתאם מתווך לאימות",
       "prompt": {
         "hostname": {
-          "label": "הזן שם מארח עבור שרת הפרוקסי המקומי (דורש הפעלה מחדש):",
-          "title": "שם פרוקסי של שרת מאחסן"
+          "label": "נא להקליד שם מארח לשרת המתווך המקומי (נדרשת פתיחה של היישום):",
+          "title": "שם המארח של המתווך"
         },
         "port": {
-          "label": "הזן פורט עבור שרת הפרוקסי המקומי (דורש הפעלה מחדש):",
-          "title": "יציאת פרוקסי"
+          "label": "נא להקליד פתחה לשרת המתווך המקומי (נדרשת פתיחה מחדש):",
+          "title": "פתחת המתווך"
         }
       }
     },
@@ -380,7 +380,7 @@
       "name": "טשטש את סרגל הניווט"
     },
     "bypass-age-restrictions": {
-      "description": "עקוף את אימות גיל המשתמש של יוטיוב",
+      "description": "מעקף אימות הגיל של נגן המוזיקה",
       "name": "עקוף את ההחמרות של הגיל"
     },
     "captions-selector": {
@@ -401,7 +401,7 @@
         "title": "פתח בחירת כתוביות"
       },
       "toast": {
-        "caption-changed": "תרגום שונה ל {{שפה}}",
+        "caption-changed": "שפת הכתוביות שונתה ל{{language}}",
         "caption-disabled": "כתוביות מושבתות",
         "no-captions": "אין כתוביות זמינות לשיר הזה"
       }
@@ -477,7 +477,7 @@
         "connected": "מחובר",
         "disconnected": "מנותק",
         "hide-duration-left": "הסתר זמן נותר",
-        "hide-github-button": "הסתר את לחצן הקישור של GitHub",
+        "hide-github-button": "הסתרת כפתור הקישור ל־GitHub",
         "play-on-application": "הפעל ביוטיוב מיוזיק",
         "set-inactivity-timeout": "הגדר פסק זמן לחוסר פעילות",
         "set-status-display-type": {
@@ -536,7 +536,7 @@
           "getting-playlist-info": "מקבל מידע על רשימת ההשמעה…",
           "loading": "בטְעִינָה…",
           "playlist-has-only-one-song": "לפלייליסט יש רק פריט אחד, מוריד אותו ישירות",
-          "playlist-id-not-found": "לא נמצא מזהה ID פלייליסט",
+          "playlist-id-not-found": "לא נמצא מזהה פלייליסט",
           "playlist-is-empty": "הרשימת ההשמעה ריקה",
           "playlist-is-mix-or-private": "שגיאה בקבלת מידע על רשימת ההשמעה: וודא כי היא אינה פרטית או רשימת השמעה \"Mixed for you\"\n\n{{error}}",
           "preparing-file": "מכין קובץ…",
@@ -605,6 +605,9 @@
     },
     "lyrics-genius": {
       "description": "מוסיף תמיכת כתוביות לרוב השירים",
+      "menu": {
+        "romanized-lyrics": "מילות שיר בתעתוק לטיני"
+      },
       "renderer": {
         "fetched-lyrics": "נאספו כתוביות לGenius"
       }
@@ -612,14 +615,14 @@
     "music-together": {
       "description": "שתף רשימת השמעה עם אחרים. כאשר המארח מנגן שיר, כל השאר ישמעו את אותו שיר",
       "dialog": {
-        "enter-host": "הזן את המזהה של המארח"
+        "enter-host": "נא להקליד מזהה מארח"
       },
       "internal": {
         "save": "שמור",
         "unknown-user": "משתמש לא מזוהה"
       },
       "menu": {
-        "click-to-copy-id": "העתק מזהה המארח",
+        "click-to-copy-id": "העתקת מזהה המארח",
         "close": "סגור Music Together",
         "connected-users": "משתמשים מחוברים",
         "disconnect": "נתק Music Together",
@@ -644,8 +647,8 @@
         "closed": "Music Together נסגר",
         "disconnected": "Music Together נותק",
         "host-failed": "נכשל באירוח Music Together",
-        "id-copied": "מזהה מארח הועתק ללוח",
-        "id-copy-failed": "נכשל בהעתקת מזהה המארח ללוח",
+        "id-copied": "מזהה המארח הועתק ללוח הגזירים",
+        "id-copy-failed": "נכשלה העתקת מזהה המארח ללוח הגזירים",
         "join-failed": "נכשלה ההצטרפות לMusic Together",
         "joined": "הצטרפת לMusic Together",
         "permission-changed": "הרשאות לMusic Together השתנו ל-\"{{permission}}\"",
@@ -653,6 +656,20 @@
         "user-connected": "{{name}} הצטרף/ה ל-Music Together",
         "user-disconnected": "{{name}} עזב/ה את Music Together"
       }
+    },
+    "navigation": {
+      "name": "ניווט",
+      "templates": {
+        "back": {
+          "title": "מעבר לעמוד הקודם"
+        },
+        "forward": {
+          "title": "מעבר לעמוד הבא"
+        }
+      }
+    },
+    "notifications": {
+      "name": "התראות"
     }
   }
 }
