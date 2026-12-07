@@ -517,6 +517,7 @@
             "buttons": {
               "ok": "אוקיי"
             },
+            "detail": "({{playlistSize}} שירים)",
             "message": "מוריד רשימת השמעה {{playlistTitle}}",
             "title": "הורדה התחילה"
           }
@@ -644,7 +645,13 @@
         "disconnected": "Music Together נותק",
         "host-failed": "נכשל באירוח Music Together",
         "id-copied": "מזהה מארח הועתק ללוח",
-        "id-copy-failed": "נכשל בהעתקת מזהה המארח ללוח"
+        "id-copy-failed": "נכשל בהעתקת מזהה המארח ללוח",
+        "join-failed": "נכשלה ההצטרפות לMusic Together",
+        "joined": "הצטרפת לMusic Together",
+        "permission-changed": "הרשאות לMusic Together השתנו ל-\"{{permission}}\"",
+        "remove-song-failed": "נכשל בהסרת השיר",
+        "user-connected": "{{name}} הצטרף/ה ל-Music Together",
+        "user-disconnected": "{{name}} עזב/ה את Music Together"
       }
     }
   }
