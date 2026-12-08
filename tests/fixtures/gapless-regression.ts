@@ -1,0 +1,231 @@
+// Deterministic state-machine fixture. Real Web Audio is covered separately by
+// gapless.electron.test.ts; this clock exposes races without timing-dependent CI.
+export async function regressionHarness(
+  modules: Record<string, string>,
+  order = ['A', 'B', 'C'],
+) {
+  const { createGaplessPlayback } = await import(modules.controller);
+  const { concat, frame, mediaHeader } = await import(modules['gapless-ump']);
+  const model = {
+    id: 'A',
+    order,
+    paused: false,
+    ready: 4,
+    seeking: false,
+    mediaTime: 100,
+    clock: 0,
+    seeks: [] as number[],
+    closes: 0,
+  };
+  const controller = createGaplessPlayback();
+  const player = document.createElement('div');
+  player.id = 'movie_player';
+  const video = document.createElement('video');
+  player.append(video);
+  document.body.append(player);
+  const queue = document.createElement('div');
+  queue.id = 'queue';
+  document.body.append(queue);
+  Object.defineProperties(video, {
+    paused: { configurable: true, get: () => model.paused },
+    readyState: { configurable: true, get: () => model.ready },
+    seeking: { configurable: true, get: () => model.seeking },
+    currentTime: {
+      configurable: true,
+      get: () => model.mediaTime,
+      set: (value: number) => {
+        model.mediaTime = value;
+        model.seeks.push(value);
+        model.seeking = true;
+      },
+    },
+  });
+  Object.assign(player, {
+    getVideoData: () => ({ video_id: model.id }),
+    getDuration: () => 200,
+    getCurrentTime: () => (model.id === 'A' ? 174 : model.mediaTime - 100),
+    preloadVideoByPlayerVars: (vars: { video_id: string }) =>
+      fetch(
+        'https://r1.test.googlevideo.com/videoplayback?range=0-4095&itag=251&clen=8192&track=' +
+          vars.video_id,
+      ),
+  });
+  Object.assign(queue, {
+    queue: {
+      getItems: () =>
+        model.order.map((videoId) => ({
+          playlistPanelVideoRenderer: {
+            videoId,
+            selected: videoId === model.id,
+          },
+        })),
+    },
+  });
+  class Param {
+    events = [{ value: 1, at: -Infinity }];
+    get value() {
+      return this.events
+        .filter((e) => e.at <= model.clock)
+        .sort((a, b) => a.at - b.at)
+        .at(-1)!.value;
+    }
+    set value(value: number) {
+      this.events.push({ value, at: model.clock });
+    }
+    setValueAtTime(value: number, at: number) {
+      this.events.push({ value, at });
+      return this;
+    }
+    cancelScheduledValues(at: number) {
+      this.events = this.events.filter((e) => e.at < at);
+      return this;
+    }
+  }
+  type ProcessEvent = {
+    inputBuffer: { getChannelData(channel: number): Float32Array };
+  };
+  class Node {
+    gain = new Param();
+    delayTime = new Param();
+    playbackRate = new Param();
+    buffer: unknown;
+    onended?: () => void;
+    onaudioprocess?: (e: ProcessEvent) => void;
+    started = false;
+    stopped = false;
+    constructor(public kind: string) {
+      this.delayTime.value = 0;
+    }
+    connect(target: Node) {
+      return target;
+    }
+    disconnect() {}
+    start() {
+      this.started = true;
+    }
+    stop() {
+      this.stopped = true;
+    }
+    finish() {
+      this.stopped = true;
+      this.onended?.();
+    }
+  }
+  const nodes: Node[] = [];
+  const node = (kind: string) => {
+    const result = new Node(kind);
+    nodes.push(result);
+    return result;
+  };
+  const samples = new Float32Array(12 * 6000);
+  let seed = 23;
+  for (let i = 0; i < samples.length; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    samples[i] = (seed / 0xffffffff - 0.5) * 0.35;
+  }
+  const context = {
+    state: 'running',
+    get currentTime() {
+      return model.clock;
+    },
+    sampleRate: 6000,
+    destination: node('destination'),
+    resume: async () => {},
+    close: async () => {
+      model.closes++;
+    },
+    createGain: () => node('gain'),
+    createDelay: () => node('delay'),
+    createChannelSplitter: () => node('splitter'),
+    createChannelMerger: () => node('merger'),
+    createScriptProcessor: () => node('processor'),
+    createBufferSource: () => node('buffer'),
+    decodeAudioData: async () => ({
+      duration: 12,
+      sampleRate: 6000,
+      getChannelData: () => samples,
+    }),
+  };
+  const source = node('element');
+  document.dispatchEvent(
+    new CustomEvent('peard:audio-source-created', {
+      detail: {
+        audioContext: context,
+        audioSource: source,
+        mediaElement: video,
+      },
+    }),
+  );
+  source.connect(context.destination);
+  const rawFetch = async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    const from = Number(url.searchParams.get('range')!.split('-')[0]);
+    const bytes = new Uint8Array(4096);
+    if (!from) bytes.set([26, 69, 223, 163]);
+    return new Response(
+      concat(
+        mediaHeader(url.searchParams.get('track')!, from),
+        frame(21, new Uint8Array([1, ...bytes])),
+        frame(22, [1]),
+      ),
+      { headers: { 'content-type': 'application/vnd.yt-ump' } },
+    );
+  };
+  window.fetch = rawFetch;
+  const nativeOpen = XMLHttpRequest.prototype.open;
+  const wait = (ms: number) =>
+    new Promise((resolve) => setTimeout(resolve, ms));
+  const deadline = Date.now() + 5000;
+  while (controller.status().event !== 'ready' && Date.now() < deadline)
+    await wait(20);
+  if (controller.status().event !== 'ready')
+    throw new Error('Regression preload not ready');
+  const h = {
+    controller,
+    model,
+    video,
+    context,
+    rawFetch,
+    nativeOpen,
+    nodes,
+    end() {
+      video.dispatchEvent(new Event('ended'));
+    },
+    next() {
+      model.id = 'B';
+      model.mediaTime = 100;
+    },
+    pause() {
+      model.paused = true;
+      video.dispatchEvent(new Event('pause'));
+    },
+    finishSeek() {
+      model.seeking = false;
+      video.dispatchEvent(new Event('seeked'));
+    },
+    feedMatches() {
+      const monitor = nodes.find((n) => n.kind === 'processor');
+      if (!monitor?.onaudioprocess) throw new Error('No monitor');
+      const probe = samples.slice(36000, 36256);
+      for (let i = 0; i < 24; i++)
+        monitor.onaudioprocess({
+          inputBuffer: { getChannelData: () => probe },
+        });
+    },
+    snapshot() {
+      return {
+        status: controller.status(),
+        prefixes: nodes
+          .filter((n) => n.kind === 'buffer')
+          .map((n) => ({ started: n.started, stopped: n.stopped })),
+        gate: nodes.find((n) => n.kind === 'gain')!.gain.value,
+        delay: nodes.find((n) => n.kind === 'delay')!.delayTime.value,
+        closes: model.closes,
+        mediaTime: model.mediaTime,
+        seeks: model.seeks,
+      };
+    },
+  };
+  Object.assign(window, { harness: h });
+  return h;
+}

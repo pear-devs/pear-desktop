@@ -16,11 +16,16 @@ prefix and native audio share downstream audio-plugin connections. Global
 `AudioContext` prototypes are not replaced. No capture stream or second playback
 context is created, and the application's context is never closed by cleanup.
 
-Handoff requires 24 matching analysis windows, an offset below 1.5 ms, and at
+Handoff requires 24 unambiguous matching analysis windows, an offset below 1.5 ms, and at
 least five seconds of prefix playback. Both gain gates are scheduled on the same
 audio clock. The previous track's delayed tail drains before changing the next
 track's native delay. Temporary sources, analysis nodes and network observers are
-released after handoff. Disabling restores unity native gain and zero delay; the
+released after handoff. A scheduled switch is counted as successful only after
+it completes. Cancelling an attempt cancels its gate schedule and restores native
+output. If an exhausted prefix cannot be aligned, the controller reconciles the
+native per-song position to the heard prefix before unmuting, waiting for seek
+completion or a one-second timeout. This fallback may leave a loading pause.
+Disabling restores unity native gain and zero delay; the
 transparent per-source routing remains until the requested restart.
 
 ## Supported transport and fallbacks
@@ -29,7 +34,12 @@ transparent per-source routing remains until the requested restart.
 - The active player's `preloadVideoByPlayerVars` and its matching UMP WebM/Opus
   response (itags 249/250/251) must be available. These are undocumented APIs.
 - A bounded continuation uses the same authorized request context and at most
-  360,000 prefix bytes. No independent stream extraction or new credentials are
+  360,000 prefix bytes plus a bounded framing allowance. Owned continuation
+  bodies are read directly and cancelled on completion/budget exhaustion; the
+  player's initial response is only observed through a clone. The UMP parser
+  handles fragmented frames incrementally, skips unknown payloads without
+  retaining them, and invalidates a whole range if any media part overflows.
+  No independent stream extraction or new credentials are
   introduced. URLs, request bodies and media bytes are not logged or persisted.
 - Ads, missing/unsupported data, a changed next item, manual seek/skip, playback
   rate changes, a replaced media element, or failed alignment return to the
@@ -48,7 +58,7 @@ coverage. This is not a universal/sample-perfect gapless guarantee.
 With dependencies and Electron installed, using Node 24:
 
 ```sh
-pnpm exec playwright test tests/gapless.unit.test.ts tests/gapless.electron.test.ts --workers=1
+pnpm exec playwright test tests/gapless.unit.test.ts tests/gapless.electron.test.ts tests/gapless.regression.test.ts --workers=1
 ```
 
 These tests use an isolated, hidden, muted Electron fixture, generated WAV and
@@ -58,3 +68,10 @@ routing, cancellation/restoration, and two consecutive natural handoffs. They do
 not contact YouTube, log into an account, or read the installed app's profile.
 Live-account and long-term listening validation of this source port is still
 required; successful tests of an earlier local prototype do not establish that.
+
+The regression suite also uses a controlled audio clock to cover live queue
+reorders, early pause, the scheduled-switch cancellation window, and fallback
+seek completion/timeouts. Waveform tests cover off-grid and competing peaks;
+stream tests cover ownership, read budgets and the player's untouched response.
+Test modules are transpiled with the existing Vite transformer, without requiring
+Node's version-specific `stripTypeScriptTypes` API.

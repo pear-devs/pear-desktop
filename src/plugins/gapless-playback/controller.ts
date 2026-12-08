@@ -1,4 +1,5 @@
 import { prepareNativeGraph, type NativeGraph } from './audio-graph';
+import { consumeMediaBody } from './stream';
 import { MAX_PREFIX_BYTES, UmpParser, type MediaRange } from './ump';
 import { downsample, matchWaveform } from './waveform';
 
@@ -37,7 +38,6 @@ interface Selection {
   queue?: QueueAPI;
   currentId: string;
   next: Track;
-  index: number;
 }
 interface Diagnostic {
   event: string;
@@ -67,6 +67,19 @@ interface Continuation {
   to: number;
 }
 type MediaRequest = CapturedRequest | Continuation;
+
+function successor(queue: QueueAPI | undefined, currentId: string) {
+  const rows = (queue?.getItems() ?? []).map(
+    (row) =>
+      row.playlistPanelVideoRenderer ??
+      row.playlistPanelVideoWrapperRenderer?.primaryRenderer
+        ?.playlistPanelVideoRenderer,
+  );
+  const index = rows.findIndex(
+    (row) => row?.selected && row.videoId === currentId,
+  );
+  return index < 0 ? undefined : rows[index + 1];
+}
 
 export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
   const state: {
@@ -212,16 +225,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     const remaining = p.getDuration?.() - position;
     if (!(remaining > 10 && remaining <= 44)) return;
     const queue = document.querySelector<QueueView>('#queue')?.queue;
-    const rows = (queue?.getItems?.() ?? []).map(
-      (row) =>
-        row.playlistPanelVideoRenderer ??
-        row.playlistPanelVideoWrapperRenderer?.primaryRenderer
-          ?.playlistPanelVideoRenderer,
-    );
-    const index = rows.findIndex(
-      (row) => row?.selected && row.videoId === info.video_id,
-    );
-    const next = index < 0 ? null : rows[index + 1];
+    const next = successor(queue, info.video_id);
     if (
       !next?.videoId ||
       next.videoId === info.video_id ||
@@ -234,7 +238,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     state.attempts++;
     state.last = { event: 'armed' };
     try {
-      arm({ p, queue, video, currentId: info.video_id, next, index });
+      arm({ p, queue, video, currentId: info.video_id, next });
     } catch {
       state.active = false;
       state.fallbacks++;
@@ -243,7 +247,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
   }, 350);
 
   function arm(selected: Selection) {
-    const { p, queue, video, currentId, next, index } = selected;
+    const { p, queue, video, currentId, next } = selected;
     const t0 = performance.now();
     const time = () => Math.round(performance.now() - t0);
     const audio = new Set([249, 250, 251]);
@@ -268,7 +272,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     let seekAt: number | undefined;
     let seekDone = false,
       terminal = false;
-    let waveformHandoff = false,
+    let handoffCompleted = false,
       ownSeek = false,
       closing = false;
     let stable = 0,
@@ -282,6 +286,9 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       mutedSink: GainNode | undefined,
       bridgeGate: GainNode | undefined;
     let switchAt: number | undefined;
+    let pendingHandoff: Record<string, number> | undefined;
+    let recovering = false,
+      recoveryDeadline = 0;
     let lastAdjust = -Infinity,
       corrections = 0;
     const events: Diagnostic[] = [];
@@ -300,6 +307,8 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           'ready',
           'bridge-start',
           'native-handoff',
+          'handoff-scheduled',
+          'fallback-seek',
           'fallback',
           'extension-response',
         ].includes(event)
@@ -492,7 +501,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       } catch {}
     }
 
-    function parser(request?: MediaRequest) {
+    function parser(
+      request?: MediaRequest,
+      accepted?: (range: MediaRange) => void,
+    ) {
       const consume = new UmpParser(next.videoId, (header) => {
         if (terminal || ended != null) return;
         const continuation =
@@ -503,6 +515,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
               header.byteStart + header.size <= continuation.to + 1
             : header.byteStart === 0
         ) {
+          accepted?.(header);
           retain(header)
             .then(() => {
               if (!continuation)
@@ -567,20 +580,32 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       }
       if (!response.ok) return;
       if (!response.headers.get('content-type')?.includes('ump')) return;
-      const reader = response.clone().body?.getReader();
-      if (!reader) return;
-      readers.add(reader);
-      const consume = parser(request);
-      try {
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          consume(value);
+      const owned = request && 'continuation' in request ? request : undefined;
+      let covered = owned?.from ?? 0,
+        complete = false;
+      const ranges = new Map<number, number>();
+      const consume = parser(request, (range) => {
+        if (!owned) return;
+        ranges.set(range.byteStart, range.size);
+        while ((ranges.get(covered) ?? 0) > 0) {
+          const size = ranges.get(covered)!;
+          ranges.delete(covered);
+          covered += size;
         }
-      } finally {
-        readers.delete(reader);
-        reader.cancel().catch(() => {});
-      }
+        complete = covered > owned.to;
+      });
+      const framingAllowance = 64 * 1024;
+      const budget =
+        (owned ? owned.to - owned.from + 1 : MAX_PREFIX_BYTES) +
+        framingAllowance;
+      await consumeMediaBody(
+        response,
+        !!owned,
+        budget,
+        consume,
+        () => terminal || ended != null || complete,
+        readers,
+      );
     }
 
     const rawFetch = window.fetch;
@@ -716,14 +741,13 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         switchAt = ctx.currentTime + 0.075;
         bridgeGate.gain.setValueAtTime(0, switchAt);
         output.gate.gain.setValueAtTime(1, switchAt);
-        waveformHandoff = true;
         closing = true;
-        state.successes++;
-        add('native-handoff', {
+        pendingHandoff = {
           differenceMs: Math.round(delta * 10000) / 10,
           handoffEpoch: Date.now() + 75,
           quality: Math.round(Math.min(a.quality, b.quality) * 100),
-        });
+        };
+        add('handoff-scheduled', pendingHandoff);
         return;
       }
       stable = 0;
@@ -782,22 +806,19 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     }
 
     function startBridge() {
-      const nextStillQueued = (queue?.getItems?.() ?? [])[index + 1];
-      const queuedId = (
-        nextStillQueued?.playlistPanelVideoRenderer ??
-        nextStillQueued?.playlistPanelVideoWrapperRenderer?.primaryRenderer
-          ?.playlistPanelVideoRenderer
-      )?.videoId;
+      const queuedId = successor(queue, currentId)?.videoId;
+      if (source || terminal) return;
+      if (queuedId !== next.videoId) {
+        stop('next item changed');
+        return;
+      }
       if (
-        source ||
-        terminal ||
         !clip ||
         clip.duration < 7 ||
         ctx.state !== 'running' ||
         video.muted ||
         adSeen ||
-        preloadAd ||
-        queuedId !== next.videoId
+        preloadAd
       ) {
         add('bridge-skipped', {
           decoded: clip?.duration ?? 0,
@@ -824,13 +845,67 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       output.gate.gain.cancelScheduledValues(ctx.currentTime);
       output.gate.gain.setValueAtTime(0, bridgeAt);
       source.onended = () => {
-        if (!terminal && !waveformHandoff)
-          stop('prefix exhausted before waveform match');
+        if (terminal) return;
+        if (
+          switchAt != null &&
+          ctx.currentTime >= switchAt &&
+          !video.paused &&
+          video.playbackRate === 1 &&
+          label(p.getVideoData()?.video_id) === 'next'
+        )
+          completeHandoff();
+        else reconcileNative();
       };
       bridging = true;
       source.start(bridgeAt);
       state.endedEpoch = Date.now() + Math.round(tail * 1000);
       add('bridge-start', { seconds: clip.duration });
+    }
+
+    function completeHandoff() {
+      if (terminal || handoffCompleted) return;
+      handoffCompleted = true;
+      state.successes++;
+      add('native-handoff', pendingHandoff);
+      stop('waveform transition complete');
+    }
+
+    function reconcileNative() {
+      if (terminal || recovering) return;
+      const nativeTime = p.getCurrentTime();
+      const heard = Math.min(
+        clip?.duration ?? 0,
+        Math.max(0, ctx.currentTime - bridgeAt),
+      );
+      if (
+        !output ||
+        label(p.getVideoData()?.video_id) !== 'next' ||
+        video.paused ||
+        !Number.isFinite(nativeTime) ||
+        !Number.isFinite(video.currentTime) ||
+        Math.abs(nativeTime - heard) < 0.002
+      ) {
+        stop('prefix exhausted before waveform match');
+        return;
+      }
+      recovering = true;
+      closing = true;
+      switchAt = undefined;
+      pendingHandoff = undefined;
+      output.gate.gain.cancelScheduledValues(ctx.currentTime);
+      output.gate.gain.setValueAtTime(0, ctx.currentTime);
+      output.delay.delayTime.value = 0;
+      output.internalSeek = true;
+      ownSeek = true;
+      seekDone = false;
+      recoveryDeadline = time() + 1000;
+      try {
+        // Preserve the per-song position even on a cumulative MediaSource clock.
+        video.currentTime += heard - nativeTime;
+        add('fallback-seek', { heardSeconds: heard });
+      } catch {
+        stop('native fallback seek unavailable');
+      }
     }
 
     const onMedia = ({ type }: Event) => {
@@ -843,11 +918,13 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         stop('playback rate changed');
         return;
       }
+      // Internal alignment seeks never request pause. Honor an actual pause,
+      // including while the next element is buffering or a seek is pending.
       if (
         type === 'pause' &&
-        track === 'current' &&
+        video.paused &&
         !video.ended &&
-        !video.seeking
+        (track === 'current' || (track === 'next' && bridging))
       ) {
         stop('paused');
         return;
@@ -859,19 +936,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         } catch {
           stop('bridge could not start');
         }
-      } else if (
-        type === 'pause' &&
-        track === 'next' &&
-        bridging &&
-        seekDone &&
-        !video.seeking &&
-        !ownSeek
-      ) {
-        stop('paused');
       }
     };
     const onSeeked = () => {
-      if (seekAt != null) seekDone = true;
+      if (seekAt != null || recovering) seekDone = true;
       ownSeek = false;
       if (output) output.internalSeek = false;
     };
@@ -882,7 +950,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     function stop(reason: string) {
       if (terminal) return;
       terminal = true;
-      if (!waveformHandoff) {
+      if (!handoffCompleted) {
         state.fallbacks++;
         add('fallback', { reason });
       }
@@ -890,7 +958,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       try {
         source?.stop();
       } catch {}
-      if (!waveformHandoff && output) output.release();
+      if (!handoffCompleted && output) output.release();
       continuationController?.abort();
       clearInterval(timer);
       for (const name of eventNames)
@@ -944,10 +1012,6 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         return;
       }
       if (output) output.refresh();
-      if (switchAt != null && ctx.currentTime >= switchAt + 0.12) {
-        stop('waveform transition complete');
-        return;
-      }
       if (track === 'other' && p.getVideoData?.()?.video_id) {
         stop('queue changed');
         output?.release();
@@ -955,12 +1019,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       }
       if (!ended && track === 'current' && time() >= nextQueueCheck) {
         nextQueueCheck = time() + 200;
-        const activeQueue = (queue?.getItems?.() ?? [])[index + 1];
-        const actualNext = (
-          activeQueue?.playlistPanelVideoRenderer ??
-          activeQueue?.playlistPanelVideoWrapperRenderer?.primaryRenderer
-            ?.playlistPanelVideoRenderer
-        )?.videoId;
+        const actualNext = successor(queue, currentId)?.videoId;
         if (actualNext !== next.videoId) {
           stop('next item changed');
           return;
@@ -969,6 +1028,22 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
 
       if (bridging && ctx.state !== 'running') {
         stop('audio context stopped');
+        return;
+      }
+      if (bridging && video.paused && !video.ended) {
+        stop('paused');
+        return;
+      }
+      if (recovering) {
+        if (
+          (!video.seeking && seekDone && video.readyState >= 3) ||
+          time() >= recoveryDeadline
+        )
+          stop('native position fallback');
+        return;
+      }
+      if (switchAt != null && ctx.currentTime >= switchAt + 0.12) {
+        completeHandoff();
         return;
       }
       if (bridging && !closing && track === 'next') alignNative();
@@ -996,7 +1071,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         }
       }
       if (boundary != null && !bridging) stop('normal playback resumed');
-      else if (time() > 150000 && !waveformHandoff)
+      else if (time() > 150000 && !handoffCompleted)
         stop('transition timed out');
     }, 28);
     cancelActive = stop;

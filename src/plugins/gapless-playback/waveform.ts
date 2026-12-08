@@ -30,35 +30,52 @@ export function matchWaveform(
     reference.length - probe.length,
     Math.ceil((near + 0.9) * sampleRate),
   );
-  let best = -1,
+  if (end < begin) return;
+  const scores = new Float32Array(end - begin + 1);
+  let sum = 0,
+    squared = 0,
+    best = -1,
     at = -1;
-  const score = (index: number) => {
-    let sum = 0,
-      squared = 0,
-      dot = 0;
-    for (let j = 0; j < centered.length; j++) {
-      const value = reference[index + j];
-      sum += value;
-      squared += value * value;
-      dot += centered[j] * value;
+  for (let j = 0; j < centered.length; j++) {
+    const value = reference[begin + j];
+    sum += value;
+    squared += value * value;
+  }
+  // Search every phase. Rolling normalization avoids recalculating reference
+  // energy/mean for each window, keeping this bounded search inexpensive.
+  for (let index = begin; index <= end; index++) {
+    if (index > begin) {
+      const old = reference[index - 1],
+        next = reference[index + centered.length - 1];
+      sum += next - old;
+      const nextPower = next * next,
+        oldPower = old * old;
+      squared += nextPower - oldPower;
     }
+    let dot = 0;
+    for (let j = 0; j < centered.length; j++)
+      dot += centered[j] * reference[index + j];
     const meanPower = (sum * sum) / probe.length;
     const quality =
       dot / Math.sqrt(power * Math.max(1e-12, squared - meanPower));
+    scores[index - begin] = quality;
     if (quality > best) {
       best = quality;
       at = index;
     }
-  };
-  for (let index = begin; index <= end; index += 3) score(index);
-  if (at < 0) return;
-  const coarse = at;
-  for (
-    let index = Math.max(begin, coarse - 2);
-    index <= Math.min(end, coarse + 2);
-    index++
-  )
-    score(index);
-  if (best >= 0.82) return { at, quality: best };
-  return undefined;
+  }
+  if (best < 0.82) return;
+  const neighborhood = Math.max(2, Math.ceil(sampleRate * 0.0015));
+  for (let i = 0; i < scores.length; i++) {
+    if (Math.abs(begin + i - at) <= neighborhood) continue;
+    const quality = scores[i];
+    if (
+      quality >= best - 0.02 &&
+      quality >= 0.82 &&
+      quality >= (scores[i - 1] ?? -Infinity) &&
+      quality >= (scores[i + 1] ?? -Infinity)
+    )
+      return;
+  }
+  return { at, quality: Math.min(1, best) };
 }

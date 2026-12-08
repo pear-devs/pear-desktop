@@ -73,10 +73,17 @@ function proto(bytes: Uint8Array) {
 }
 
 export class UmpParser {
-  private rest = new Uint8Array();
   private headers = new Map<number, MediaRange>();
   private decoder = new TextDecoder();
-
+  private field = new Uint8Array(5);
+  private fieldBytes = 0;
+  private type: number | undefined;
+  private length: number | undefined;
+  private remaining = 0;
+  private payload: Uint8Array<ArrayBuffer> | undefined;
+  private payloadAt = 0;
+  private headerId: number | undefined;
+  private media: MediaRange | undefined;
   private videoId: string;
   private onRange: (range: MediaRange) => void;
 
@@ -85,60 +92,116 @@ export class UmpParser {
     this.onRange = onRange;
   }
 
-  feed(chunk: Uint8Array) {
-    if (this.rest.length + chunk.length > 12 * 1024 * 1024)
-      throw new Error('Preload capture limit');
-    const data = new Uint8Array(this.rest.length + chunk.length);
-    data.set(this.rest);
-    data.set(chunk, this.rest.length);
-    let offset = 0;
-    while (offset < data.length) {
-      const part = uint(data, offset, true);
-      const length = part && uint(data, part[1], true);
-      if (!length || length[1] + length[0] > data.length) break;
-      const [type] = part;
-      const [size, start] = length;
-      const end = start + size;
-      offset = end;
-      if (type === 20) {
-        const fields = proto(data.subarray(start, end));
-        const id = fields.get(2),
-          format = fields.get(13);
-        const itag =
-          fields.get(3) ??
-          (format instanceof Uint8Array ? proto(format).get(1) : undefined);
-        const headerId = fields.get(1),
-          byteStart = fields.get(6);
-        // A header ID can be reused for another track/format. Never append its
-        // bytes to an older accepted header if the new header is unsupported.
-        if (typeof headerId === 'number') this.headers.delete(headerId);
-        if (
-          typeof itag !== 'number' ||
-          ![249, 250, 251].includes(itag) ||
-          !(id instanceof Uint8Array) ||
-          this.decoder.decode(id) !== this.videoId ||
-          typeof headerId !== 'number' ||
-          typeof byteStart !== 'number' ||
-          !Number.isSafeInteger(byteStart) ||
-          byteStart < 0 ||
-          byteStart > MAX_PREFIX_BYTES
-        )
-          continue;
-        if (this.headers.size >= 64)
-          throw new Error('Too many preload headers');
-        this.headers.set(headerId, { itag, byteStart, chunks: [], size: 0 });
-      } else if (type === 21 && size > 1) {
-        const header = this.headers.get(data[start]);
-        if (header && header.size + size - 1 <= MAX_PREFIX_BYTES) {
-          header.chunks.push(data.slice(start + 1, end));
-          header.size += size - 1;
-        }
-      } else if (type === 22 && size) {
-        const header = this.headers.get(data[start]);
-        if (header?.size) this.onRange(header);
-        this.headers.delete(data[start]);
-      }
+  private acceptHeader(bytes: Uint8Array) {
+    const fields = proto(bytes);
+    const id = fields.get(2),
+      format = fields.get(13);
+    const itag =
+      fields.get(3) ??
+      (format instanceof Uint8Array ? proto(format).get(1) : undefined);
+    const headerId = fields.get(1),
+      byteStart = fields.get(6);
+    if (typeof headerId === 'number') this.headers.delete(headerId);
+    if (
+      typeof itag !== 'number' ||
+      ![249, 250, 251].includes(itag) ||
+      !(id instanceof Uint8Array) ||
+      this.decoder.decode(id) !== this.videoId ||
+      typeof headerId !== 'number' ||
+      typeof byteStart !== 'number' ||
+      !Number.isSafeInteger(byteStart) ||
+      byteStart < 0 ||
+      byteStart > MAX_PREFIX_BYTES
+    )
+      return;
+    if (this.headers.size >= 64) throw new Error('Too many preload headers');
+    this.headers.set(headerId, { itag, byteStart, chunks: [], size: 0 });
+  }
+
+  private begin(size: number) {
+    this.length = size;
+    this.remaining = size;
+    this.payloadAt = 0;
+    this.headerId = undefined;
+    this.media = undefined;
+    this.payload = undefined;
+    if (this.type === 20) {
+      // Metadata is small. An unparsed oversized header could reuse an old ID.
+      if (size > 64 * 1024) this.headers.clear();
+      else this.payload = new Uint8Array(size);
     }
-    this.rest = data.slice(offset);
+  }
+
+  private selectMedia(id: number) {
+    const header = this.headers.get(id),
+      size = this.length! - 1;
+    if (!header || size <= 0) return;
+    if (
+      header.size + size > MAX_PREFIX_BYTES ||
+      header.byteStart + header.size + size > MAX_PREFIX_BYTES ||
+      header.chunks.length >= 256
+    ) {
+      // A dropped middle payload must invalidate the whole contiguous range.
+      this.headers.delete(id);
+      return;
+    }
+    this.media = header;
+    this.payload = new Uint8Array(size);
+  }
+
+  private finish() {
+    if (this.type === 20 && this.payload) this.acceptHeader(this.payload);
+    else if (this.type === 21 && this.media && this.payload) {
+      this.media.chunks.push(this.payload);
+      this.media.size += this.payload.length;
+    } else if (this.type === 22 && this.headerId !== undefined) {
+      const header = this.headers.get(this.headerId);
+      this.headers.delete(this.headerId);
+      if (header?.size) this.onRange(header);
+    }
+    this.type = undefined;
+    this.length = undefined;
+    this.payload = undefined;
+    this.media = undefined;
+  }
+
+  feed(chunk: Uint8Array) {
+    if (chunk.length > 12 * 1024 * 1024)
+      throw new Error('Preload capture limit');
+    let at = 0;
+    while (at < chunk.length) {
+      if (this.type === undefined || this.length === undefined) {
+        this.field[this.fieldBytes++] = chunk[at++];
+        const value = uint(this.field.subarray(0, this.fieldBytes), 0, true);
+        if (!value) continue;
+        this.fieldBytes = 0;
+        if (this.type === undefined) this.type = value[0];
+        else {
+          this.begin(value[0]);
+          if (!this.remaining) this.finish();
+        }
+        continue;
+      }
+      if (
+        (this.type === 21 || this.type === 22) &&
+        this.headerId === undefined
+      ) {
+        this.headerId = chunk[at++];
+        this.remaining--;
+        if (this.type === 21) this.selectMedia(this.headerId);
+        if (!this.remaining) {
+          this.finish();
+          continue;
+        }
+      }
+      const count = Math.min(this.remaining, chunk.length - at);
+      if (this.payload) {
+        this.payload.set(chunk.subarray(at, at + count), this.payloadAt);
+        this.payloadAt += count;
+      }
+      at += count;
+      this.remaining -= count;
+      if (!this.remaining) this.finish();
+    }
   }
 }

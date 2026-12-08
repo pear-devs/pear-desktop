@@ -1,6 +1,4 @@
-import fs from 'node:fs';
 import path from 'node:path';
-import { stripTypeScriptTypes } from 'node:module';
 
 import {
   test,
@@ -10,31 +8,16 @@ import {
   type Page,
 } from '@playwright/test';
 
+import { getGaplessModules } from './fixtures/gapless-modules';
+
 const root = path.resolve(import.meta.dirname, '..');
-const directory = path.join(root, 'src/plugins/gapless-playback');
-const modules: Record<string, string> = {};
-for (const name of ['audio-graph', 'ump', 'waveform', 'controller']) {
-  let source = stripTypeScriptTypes(
-    fs.readFileSync(path.join(directory, name + '.ts'), 'utf8'),
-    { mode: 'strip' },
-  );
-  for (const [dependency, url] of Object.entries(modules))
-    source = source
-      .replaceAll(`'./${dependency}'`, JSON.stringify(url))
-      .replaceAll(`"./${dependency}"`, JSON.stringify(url));
-  modules[name] =
-    'data:text/javascript;base64,' + Buffer.from(source).toString('base64');
-}
+let modules: Record<string, string>;
 let app: ElectronApplication;
 let page: Page;
-for (const name of ['gapless-ump', 'gapless-audio']) {
-  const source = stripTypeScriptTypes(
-    fs.readFileSync(path.join(root, 'tests/fixtures', name + '.ts'), 'utf8'),
-    { mode: 'strip' },
-  );
-  modules[name] =
-    'data:text/javascript;base64,' + Buffer.from(source).toString('base64');
-}
+test.beforeAll(async () => {
+  modules = await getGaplessModules();
+});
+
 test.beforeEach(async ({}, info) => {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env))
