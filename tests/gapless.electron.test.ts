@@ -362,3 +362,40 @@ test('real Opus prefixes bridge consecutive natural media ends through the origi
   expect(result.xhrRestored).toBe(true);
   await page.evaluate('harness.controller.stop()');
 });
+
+for (const outcome of ['pause', 'rate', 'complete'] as const) {
+  test(`native analysis input is removed after ${outcome}, preserving native output`, async () => {
+    const result = await page.evaluate(
+      async ({ modules, outcome }) => {
+        const { checkAnalysisCleanup } = await import(
+          modules['gapless-cleanup']
+        );
+        return (await checkAnalysisCleanup(modules, outcome)) as {
+          connectedBefore: boolean;
+          inputRemained: boolean;
+          energy: number;
+          contextState: string;
+          delayBefore: number;
+          delayAfter: number;
+          successes: number;
+          fallbacks: number;
+        };
+      },
+      { modules, outcome },
+    );
+    expect(result.connectedBefore).toBe(true);
+    expect(result.inputRemained).toBe(false);
+    expect(result.contextState).toBe('running');
+    if (outcome === 'complete') {
+      expect(result.successes).toBe(1);
+      expect(result.fallbacks).toBe(0);
+      expect(result.delayBefore).toBeGreaterThan(0.01);
+      expect(result.delayAfter).toBeCloseTo(result.delayBefore, 5);
+    } else {
+      expect(result.successes).toBe(0);
+      expect(result.fallbacks).toBe(1);
+      expect(result.delayAfter).toBe(0);
+    }
+    if (outcome !== 'pause') expect(result.energy).toBeGreaterThan(1e-5);
+  });
+}

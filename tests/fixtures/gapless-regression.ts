@@ -206,7 +206,8 @@ export async function regressionHarness(
     feedMatches() {
       const monitor = nodes.find((n) => n.kind === 'processor');
       if (!monitor?.onaudioprocess) throw new Error('No monitor');
-      const probe = samples.slice(36000, 36256);
+      const at = Math.round((model.clock - 0.2) * 6000);
+      const probe = samples.slice(at, at + 256);
       for (let i = 0; i < 24; i++)
         monitor.onaudioprocess({
           inputBuffer: { getChannelData: () => probe },

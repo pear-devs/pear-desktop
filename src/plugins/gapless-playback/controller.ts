@@ -279,7 +279,9 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       sampleRate = 6000,
       stride = 1;
     let reference = new Float32Array();
-    let analysis: { nativeSplitter: ChannelSplitterNode } | undefined;
+    let analysis:
+      | { nativeSplitter: ChannelSplitterNode; delay: DelayNode }
+      | undefined;
     let monitor: ScriptProcessorNode | undefined,
       splitter: ChannelSplitterNode | undefined;
     let merger: ChannelMergerNode | undefined,
@@ -786,6 +788,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         output.internalSeek = true;
         ownSeek = true;
         seekAt = time();
+        lastAdjust = ctx.currentTime;
         output.delay.delayTime.value = 0;
         video.currentTime += near - p.getCurrentTime() + 0.38;
         return;
@@ -802,7 +805,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       mutedSink.gain.value = 0;
       merger.connect(monitor).connect(mutedSink).connect(ctx.destination);
       monitor.onaudioprocess = compare;
-      analysis = { nativeSplitter };
+      analysis = { nativeSplitter, delay: output.delay };
     }
 
     function startBridge() {
@@ -940,6 +943,9 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     };
     const onSeeked = () => {
       if (seekAt != null || recovering) seekDone = true;
+      // A seek can complete while ScriptProcessor still holds pre-seek input.
+      // Let those blocks drain before using them for another correction.
+      if (ownSeek) lastAdjust = ctx.currentTime;
       ownSeek = false;
       if (output) output.internalSeek = false;
     };
@@ -958,6 +964,11 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       try {
         source?.stop();
       } catch {}
+      // Keep the exact input node: release() clears output on cancellation.
+      // Disconnect this edge independently of the other node cleanups.
+      try {
+        analysis?.delay.disconnect(analysis.nativeSplitter);
+      } catch {}
       if (!handoffCompleted && output) output.release();
       continuationController?.abort();
       clearInterval(timer);
@@ -973,8 +984,6 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         splitter?.disconnect();
         merger?.disconnect();
         mutedSink?.disconnect();
-        if (analysis && output)
-          output.delay.disconnect(analysis.nativeSplitter);
         analysis?.nativeSplitter.disconnect();
       } catch {}
       // Pear owns this AudioContext; never close it during patch cleanup.

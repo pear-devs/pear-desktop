@@ -19,10 +19,14 @@ context is created, and the application's context is never closed by cleanup.
 Handoff requires 24 unambiguous matching analysis windows, an offset below 1.5 ms, and at
 least five seconds of prefix playback. Both gain gates are scheduled on the same
 audio clock. The previous track's delayed tail drains before changing the next
-track's native delay. Temporary sources, analysis nodes and network observers are
+track's native delay. Post-seek analysis waits for queued pre-seek input blocks to drain, measured from
+the owned seek completing rather than only from its assignment.
+Temporary sources, analysis nodes and network observers are
 released after handoff. A scheduled switch is counted as successful only after
 it completes. Cancelling an attempt cancels its gate schedule and restores native
-output. If an exhausted prefix cannot be aligned, the controller reconciles the
+output. The native delay-to-analysis input edge is removed independently before
+releasing output, on both completion and cancellation. If an exhausted prefix
+cannot be aligned, the controller reconciles the
 native per-song position to the heard prefix before unmuting, waiting for seek
 completion or a one-second timeout. This fallback may leave a loading pause.
 Disabling restores unity native gain and zero delay; the
@@ -73,5 +77,8 @@ The regression suite also uses a controlled audio clock to cover live queue
 reorders, early pause, the scheduled-switch cancellation window, and fallback
 seek completion/timeouts. Waveform tests cover off-grid and competing peaks;
 stream tests cover ownership, read budgets and the player's untouched response.
+Real AudioNode cleanup cases also verify that the analysis input was connected,
+is absent after pause/rate cancellation and completion, and that native output
+has signal after rate cancellation and a completed handoff.
 Test modules are transpiled with the existing Vite transformer, without requiring
 Node's version-specific `stripTypeScriptTypes` API.

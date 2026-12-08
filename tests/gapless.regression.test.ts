@@ -85,12 +85,16 @@ async function prepareSwitch() {
   await setup();
   await page.evaluate('harness.end();harness.next();harness.model.clock=6.4');
   await expect.poll(() => page.evaluate('harness.model.seeks.length')).toBe(1);
-  await page.evaluate('harness.finishSeek()');
+  await page.evaluate('harness.model.clock=7;harness.finishSeek()');
   await expect
     .poll(() => page.evaluate("harness.nodes.some(n=>n.kind==='processor')"))
     .toBe(true);
+  await page.evaluate('harness.feedMatches()');
+  expect(await page.evaluate('harness.controller.status().event')).toBe(
+    'bridge-start',
+  );
   await page.evaluate(
-    "harness.nodes.find(n=>n.kind==='delay').delayTime.value=.2;harness.feedMatches()",
+    "harness.model.clock=7.4;harness.nodes.find(n=>n.kind==='delay').delayTime.value=.2;harness.feedMatches()",
   );
   expect(await page.evaluate('harness.controller.status().event')).toBe(
     'handoff-scheduled',
@@ -121,7 +125,7 @@ for (const action of ['rate', 'pause'])
   });
 test('only a completed handoff reports success and preserves the aligned delay', async () => {
   await prepareSwitch();
-  await page.evaluate('harness.model.clock=6.7');
+  await page.evaluate('harness.model.clock=7.7');
   await expect
     .poll(() => page.evaluate('harness.controller.status().active'))
     .toBe(false);
