@@ -10,7 +10,7 @@ import { app, type BrowserWindow, dialog, ipcMain } from 'electron';
 import is from 'electron-is';
 import filenamify from 'filenamify';
 import lazyVar from 'lazy-var';
-import NodeID3 from 'node-id3';
+import { type TagPatch, updateBuffer } from 'music-metadata';
 import {
   Innertube,
   UniversalCache,
@@ -516,11 +516,7 @@ async function downloadSongUnsafe(
   );
 
   if (fileBuffer && targetFileExtension === 'mp3') {
-    fileBuffer = await writeID3(
-      Buffer.from(fileBuffer),
-      metadata,
-      sendFeedback,
-    );
+    fileBuffer = await writeID3(fileBuffer, metadata, sendFeedback);
   }
 
   if (fileBuffer) {
@@ -614,6 +610,8 @@ async function iterableStreamToProcessedUint8Array(
           safeVideoName,
           ...presetFfmpegArgs,
           ...getFFmpegMetadataArgs(metadata),
+          // music-metadata updates ID3v2.4 tags
+          ...(extension === 'mp3' ? ['-id3v2_version', '4'] : []),
           safeVideoNameWithExtension,
         );
       } finally {
@@ -640,39 +638,42 @@ const getCoverBuffer = async (url: string) => {
 };
 
 async function writeID3(
-  buffer: Buffer,
+  buffer: Uint8Array,
   metadata: CustomSongInfo,
   sendFeedback: (str: string, value?: number) => void,
 ) {
   try {
     sendFeedback(t('plugins.downloader.backend.feedback.writing-id3'));
-    const tags: NodeID3.Tags = {};
 
-    // Create the metadata tags
-    tags.title = metadata.title;
-    tags.artist = metadata.artist;
+    const coverBuffer = await getCoverBuffer(metadata.imageSrc ?? '');
+    const trackNumber = Number(metadata.trackId);
+
+    const tags: TagPatch = {
+      title: metadata.title,
+      artist: metadata.artist,
+    };
 
     if (metadata.album) {
       tags.album = metadata.album;
     }
 
-    const coverBuffer = await getCoverBuffer(metadata.imageSrc ?? '');
+    if (Number.isSafeInteger(trackNumber) && trackNumber > 0) {
+      tags.trackNumber = trackNumber;
+      tags.trackTotal = null;
+    }
+
     if (coverBuffer) {
-      tags.image = {
-        mime: 'image/png',
-        type: {
-          id: NodeID3.TagConstants.AttachedPicture.PictureType.FRONT_COVER,
+      tags.picture = [
+        {
+          format: 'image/png',
+          type: 'Cover (front)',
+          description: 'thumbnail',
+          data: coverBuffer,
         },
-        description: 'thumbnail',
-        imageBuffer: coverBuffer,
-      };
+      ];
     }
 
-    if (metadata.trackId) {
-      tags.trackNumber = metadata.trackId;
-    }
-
-    return NodeID3.write(tags, buffer);
+    return await updateBuffer(buffer, tags);
   } catch (error: unknown) {
     sendError(error as Error, `${metadata.artist} - ${metadata.title}`);
     return null;
