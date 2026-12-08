@@ -4,6 +4,7 @@
 export async function checkAnalysisCleanup(
   modules: Record<string, string>,
   outcome: 'pause' | 'rate' | 'complete',
+  preparationDelay = 0,
 ) {
   const { createGaplessPlayback } = await import(modules.controller);
   const { concat, frame, mediaHeader } = await import(modules['gapless-ump']);
@@ -100,8 +101,8 @@ export async function checkAnalysisCleanup(
   const analyser = context.createAnalyser();
   native.connect(analyser);
   analyser.connect(context.destination);
-  native.start();
   await context.resume();
+  let nativeStarted = false;
   window.fetch = async (input: RequestInfo | URL) => {
     const from = Number(
       new URL(String(input)).searchParams.get('range')!.split('-')[0],
@@ -131,6 +132,11 @@ export async function checkAnalysisCleanup(
   };
   try {
     await until(() => controller.status().event === 'ready', 'No prefix');
+    await wait(preparationDelay);
+    // The mocked seek changes only model.time, not this real audio source.
+    // Give it a fixed lead over the bridge, independent of preload/startup time.
+    native.start(context.currentTime, 0.2);
+    nativeStarted = true;
     video.dispatchEvent(new Event('ended'));
     model.id = 'B';
     await until(() => model.seeks > 0, 'No alignment seek');
@@ -193,7 +199,7 @@ export async function checkAnalysisCleanup(
     };
   } finally {
     controller.stop();
-    native.stop();
+    if (nativeStarted) native.stop();
     await context.close();
   }
 }

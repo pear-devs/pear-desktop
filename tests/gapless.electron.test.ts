@@ -363,14 +363,23 @@ test('real Opus prefixes bridge consecutive natural media ends through the origi
   await page.evaluate('harness.controller.stop()');
 });
 
-for (const outcome of ['pause', 'rate', 'complete'] as const) {
-  test(`native analysis input is removed after ${outcome}, preserving native output`, async () => {
+for (const [outcome, preparationDelay] of [
+  ['pause', 0],
+  ['rate', 0],
+  ['complete', 0],
+  ['complete', 1200],
+] as const) {
+  test(`native analysis input is removed after ${outcome} (${preparationDelay}ms preparation delay), preserving native output`, async () => {
     const result = await page.evaluate(
-      async ({ modules, outcome }) => {
+      async ({ modules, outcome, preparationDelay }) => {
         const { checkAnalysisCleanup } = await import(
           modules['gapless-cleanup']
         );
-        return (await checkAnalysisCleanup(modules, outcome)) as {
+        return (await checkAnalysisCleanup(
+          modules,
+          outcome,
+          preparationDelay,
+        )) as {
           connectedBefore: boolean;
           inputRemained: boolean;
           energy: number;
@@ -381,7 +390,7 @@ for (const outcome of ['pause', 'rate', 'complete'] as const) {
           fallbacks: number;
         };
       },
-      { modules, outcome },
+      { modules, outcome, preparationDelay },
     );
     expect(result.connectedBefore).toBe(true);
     expect(result.inputRemained).toBe(false);

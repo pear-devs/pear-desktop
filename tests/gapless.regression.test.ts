@@ -163,3 +163,103 @@ test('an actual pause is honored even while the internal alignment seek is pendi
   expect(await page.evaluate('harness.controller.status().active')).toBe(false);
   expect(await page.evaluate('harness.snapshot().gate')).toBe(1);
 });
+
+async function prepareAlignmentSeek() {
+  await setup();
+  await page.evaluate('harness.end();harness.next();harness.model.clock=6.4');
+  await expect.poll(() => page.evaluate('harness.model.seeks.length')).toBe(1);
+  expect(await page.evaluate('harness.model.seeking')).toBe(true);
+}
+
+for (const [notification, nearby] of [
+  ['seeking', false],
+  ['seeked', false],
+  ['prefix-ended', false],
+  ['poll', false],
+  ['seeking', true],
+] as const) {
+  test(`external seek superseding alignment preserves the user position (${notification}, ${nearby ? 'nearby' : 'distant'})`, async () => {
+    await prepareAlignmentSeek();
+    const target = await page.evaluate(
+      ({ notification, nearby }) => {
+        const target = nearby ? harness.model.mediaTime + 0.1 : 160;
+        harness.video.currentTime = target;
+        if (notification === 'seeking')
+          harness.video.dispatchEvent(new Event('seeking'));
+        else if (notification === 'seeked') harness.finishSeek();
+        else if (notification === 'prefix-ended') {
+          harness.model.clock = 12;
+          harness.nodes.find((node) => node.kind === 'buffer')!.finish();
+        }
+        return target;
+      },
+      { notification, nearby },
+    );
+    await expect
+      .poll(() => page.evaluate('harness.controller.status().active'))
+      .toBe(false);
+    // Exhaustion after cancellation must not reconcile back to the heard prefix.
+    await page.evaluate(
+      "harness.model.clock=12;harness.nodes.find(n=>n.kind==='buffer').finish()",
+    );
+    const result = await page.evaluate(() => harness.snapshot());
+    expect(result.mediaTime).toBe(target);
+    expect(result.seeks).toHaveLength(2);
+    expect(result.status.successes).toBe(0);
+    expect(result.status.fallbacks).toBe(1);
+    expect(result.prefixes[0].stopped).toBe(true);
+    expect(result.gate).toBe(1);
+    expect(result.delay).toBe(0);
+    expect(result.closes).toBe(0);
+  });
+}
+
+for (const notification of ['seeking', 'seeked'] as const) {
+  test(`external seek superseding fallback recovery preserves the user position (${notification})`, async () => {
+    await setup();
+    await page.evaluate(
+      "harness.model.ready=0;harness.end();harness.next();harness.model.mediaTime=112.38;harness.model.clock=12;harness.nodes.find(n=>n.kind==='buffer').finish()",
+    );
+    expect(await page.evaluate('harness.snapshot().mediaTime')).toBe(112);
+    expect(await page.evaluate('harness.snapshot().gate')).toBe(0);
+    await page.evaluate((notification) => {
+      harness.video.currentTime = 160;
+      if (notification === 'seeking')
+        harness.video.dispatchEvent(new Event('seeking'));
+      else harness.finishSeek();
+    }, notification);
+    await expect
+      .poll(() => page.evaluate('harness.controller.status().active'))
+      .toBe(false);
+    const result = await page.evaluate(() => harness.snapshot());
+    expect(result.mediaTime).toBe(160);
+    expect(result.seeks).toEqual([112, 160]);
+    expect(result.status.successes).toBe(0);
+    expect(result.gate).toBe(1);
+    expect(result.delay).toBe(0);
+  });
+}
+
+test('an owned seek tolerates media-time rounding and still waits for post-seek input to drain', async () => {
+  await prepareAlignmentSeek();
+  await page.evaluate(() => {
+    harness.model.mediaTime += 0.005;
+    harness.video.dispatchEvent(new Event('seeking'));
+    harness.model.clock = 7;
+    harness.finishSeek();
+  });
+  await expect
+    .poll(() => page.evaluate("harness.nodes.some(n=>n.kind==='processor')"))
+    .toBe(true);
+  await page.evaluate('harness.feedMatches()');
+  expect(await page.evaluate('harness.controller.status().event')).toBe(
+    'bridge-start',
+  );
+  await page.evaluate(
+    "harness.model.clock=7.4;harness.nodes.find(n=>n.kind==='delay').delayTime.value=.2;harness.feedMatches()",
+  );
+  expect(await page.evaluate('harness.controller.status().event')).toBe(
+    'handoff-scheduled',
+  );
+  expect(await page.evaluate('harness.model.seeks.length')).toBe(1);
+});

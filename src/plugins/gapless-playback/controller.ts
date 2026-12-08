@@ -49,7 +49,7 @@ interface Output {
   master: GainNode;
   delay: DelayNode;
   gate: GainNode;
-  internalSeek: boolean;
+  seekTarget?: number;
   setTrack(id: string): void;
   refresh(): void;
   update(): void;
@@ -67,6 +67,15 @@ interface Continuation {
   to: number;
 }
 type MediaRequest = CapturedRequest | Continuation;
+
+function atSeekTarget(position: number, target: number | undefined) {
+  // Allow ordinary media-time rounding, not a different requested position.
+  return (
+    target !== undefined &&
+    Number.isFinite(position) &&
+    Math.abs(position - target) <= 0.02
+  );
+}
 
 function successor(queue: QueueAPI | undefined, currentId: string) {
   const rows = (queue?.getItems() ?? []).map(
@@ -131,7 +140,6 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       master,
       delay: graph.delay,
       gate: graph.gate,
-      internalSeek: false,
       setTrack(id: string) {
         target = id;
       },
@@ -157,7 +165,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     };
     function onControl(event: Event) {
       if (event.type === 'volumechange') result.update();
-      else if (event.type === 'seeking' && !result.internalSeek) {
+      else if (
+        event.type === 'seeking' &&
+        !atSeekTarget(video.currentTime, result.seekTarget)
+      ) {
         cancelActive?.('manual seek');
         result.release();
       } else if (event.type === 'pause' && !video.ended && !state.active)
@@ -718,7 +729,32 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     const match = (probe: Float32Array, near: number) =>
       matchWaveform(reference, probe, near, sampleRate);
 
+    function ownsSeek() {
+      return ownSeek && atSeekTarget(video.currentTime, output?.seekTarget);
+    }
+
+    function seekNative(target: number) {
+      if (!output || terminal) return false;
+      if (ownSeek && !ownsSeek()) {
+        stop('external seek');
+        return false;
+      }
+      ownSeek = true;
+      output.seekTarget = Math.max(0, target);
+      try {
+        video.currentTime = output.seekTarget;
+        return true;
+      } catch {
+        stop('native seek unavailable');
+        return false;
+      }
+    }
+
     function compare({ inputBuffer }: AudioProcessingEvent) {
+      if (ownSeek && !ownsSeek()) {
+        stop('external seek');
+        return;
+      }
       if (
         terminal ||
         closing ||
@@ -759,12 +795,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         output.delay.delayTime.value = requestedDelay;
         lastAdjust = ctx.currentTime;
       } else if (delta < 0 && near + 1 < clip.duration) {
-        output.internalSeek = true;
-        ownSeek = true;
         seekAt = time();
         seekDone = false;
         output.delay.delayTime.value = 0;
-        video.currentTime += -delta + 0.38;
+        if (!seekNative(video.currentTime - delta + 0.38)) return;
         lastAdjust = ctx.currentTime + 0.15;
       }
     }
@@ -785,12 +819,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       // Drain the previous song's delayed tail before changing the native delay.
       if (near < 0.1) return;
       if (seekAt == null && near + 0.8 < clip.duration) {
-        output.internalSeek = true;
-        ownSeek = true;
         seekAt = time();
         lastAdjust = ctx.currentTime;
         output.delay.delayTime.value = 0;
-        video.currentTime += near - p.getCurrentTime() + 0.38;
+        seekNative(video.currentTime + near - p.getCurrentTime() + 0.38);
         return;
       }
       if (monitor || (!seekDone && time() - (seekAt ?? 0) <= 600)) return;
@@ -875,6 +907,12 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
 
     function reconcileNative() {
       if (terminal || recovering) return;
+      // A newer seek can supersede ours without a second `seeking` event.
+      // Never use prefix recovery to overwrite that newer playback position.
+      if ((ownSeek && !ownsSeek()) || (video.seeking && !ownSeek)) {
+        stop('external seek');
+        return;
+      }
       const nativeTime = p.getCurrentTime();
       const heard = Math.min(
         clip?.duration ?? 0,
@@ -898,22 +936,17 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       output.gate.gain.cancelScheduledValues(ctx.currentTime);
       output.gate.gain.setValueAtTime(0, ctx.currentTime);
       output.delay.delayTime.value = 0;
-      output.internalSeek = true;
-      ownSeek = true;
       seekDone = false;
       recoveryDeadline = time() + 1000;
-      try {
-        // Preserve the per-song position even on a cumulative MediaSource clock.
-        video.currentTime += heard - nativeTime;
+      // Preserve the per-song position even on a cumulative MediaSource clock.
+      if (seekNative(video.currentTime + heard - nativeTime)) {
         add('fallback-seek', { heardSeconds: heard });
-      } catch {
-        stop('native fallback seek unavailable');
       }
     }
 
     const onMedia = ({ type }: Event) => {
       const track = label(p.getVideoData?.()?.video_id);
-      if (type === 'seeking' && !ownSeek) {
+      if (type === 'seeking' && !ownsSeek()) {
         stop('seeked');
         return;
       }
@@ -942,12 +975,16 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       }
     };
     const onSeeked = () => {
+      if (!ownsSeek()) {
+        stop('external seek');
+        return;
+      }
       if (seekAt != null || recovering) seekDone = true;
       // A seek can complete while ScriptProcessor still holds pre-seek input.
       // Let those blocks drain before using them for another correction.
       if (ownSeek) lastAdjust = ctx.currentTime;
       ownSeek = false;
-      if (output) output.internalSeek = false;
+      if (output) output.seekTarget = undefined;
     };
     const onVolume = () => {
       output?.update();
@@ -956,6 +993,8 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     function stop(reason: string) {
       if (terminal) return;
       terminal = true;
+      ownSeek = false;
+      if (output) output.seekTarget = undefined;
       if (!handoffCompleted) {
         state.fallbacks++;
         add('fallback', { reason });
@@ -1021,6 +1060,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         return;
       }
       if (output) output.refresh();
+      if (ownSeek && !ownsSeek()) {
+        stop('external seek');
+        return;
+      }
       if (track === 'other' && p.getVideoData?.()?.video_id) {
         stop('queue changed');
         output?.release();

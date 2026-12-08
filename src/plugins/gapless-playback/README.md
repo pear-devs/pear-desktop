@@ -21,6 +21,9 @@ least five seconds of prefix playback. Both gain gates are scheduled on the same
 audio clock. The previous track's delayed tail drains before changing the next
 track's native delay. Post-seek analysis waits for queued pre-seek input blocks to drain, measured from
 the owned seek completing rather than only from its assignment.
+An internal seek is recognized by its requested media-time target. A newer
+external seek cancels the bridge and recovery without rewriting the user's
+position, including when only the final `seeked` event is delivered.
 Temporary sources, analysis nodes and network observers are
 released after handoff. A scheduled switch is counted as successful only after
 it completes. Cancelling an attempt cancels its gate schedule and restores native
@@ -75,10 +78,14 @@ required; successful tests of an earlier local prototype do not establish that.
 
 The regression suite also uses a controlled audio clock to cover live queue
 reorders, early pause, the scheduled-switch cancellation window, and fallback
-seek completion/timeouts. Waveform tests cover off-grid and competing peaks;
+seek completion/timeouts, external seeks superseding alignment/recovery, and
+ordinary media-time rounding without bypassing post-seek settling.
+Waveform tests cover off-grid and competing peaks;
 stream tests cover ownership, read budgets and the player's untouched response.
 Real AudioNode cleanup cases also verify that the analysis input was connected,
 is absent after pause/rate cancellation and completion, and that native output
 has signal after rate cancellation and a completed handoff.
+The synthetic native signal starts at a fixed offset from the bridge; completion
+is also checked after an additional 1.2-second preparation delay.
 Test modules are transpiled with the existing Vite transformer, without requiring
 Node's version-specific `stripTypeScriptTypes` API.
