@@ -17,6 +17,7 @@ export async function getGaplessModules() {
     'gapless-audio',
     'gapless-regression',
     'gapless-cleanup',
+    'gapless-startup',
   ]) {
     const filename = name.startsWith('gapless-')
       ? path.join(root, 'tests/fixtures', name + '.ts')

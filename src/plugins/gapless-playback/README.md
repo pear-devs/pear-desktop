@@ -24,6 +24,11 @@ the owned seek completing rather than only from its assignment.
 An internal seek is recognized by its requested media-time target. A newer
 external seek cancels the bridge and recovery without rewriting the user's
 position, including when only the final `seeked` event is delivered.
+During a bridge, a paused media element can still belong to a player that is
+playing or buffering. The controller uses the optional player-state API to keep
+the prefix audible through that loading interval. A player PAUSED state remains
+an immediate cancellation, including when the element was already paused and
+there is no second pause event. Missing/unknown state retains strict cancellation.
 Temporary sources, analysis nodes and network observers are
 released after handoff. A scheduled switch is counted as successful only after
 it completes. Cancelling an attempt cancels its gate schedule and restores native
@@ -87,5 +92,8 @@ is absent after pause/rate cancellation and completion, and that native output
 has signal after rate cancellation and a completed handoff.
 The synthetic native signal starts at a fixed offset from the bridge; completion
 is also checked after an additional 1.2-second preparation delay.
+Real media-source startup cases hold the next element paused for 1.2 seconds,
+measure prefix output during loading, then verify a matched native handoff or
+an explicit player pause with no additional media pause event.
 Test modules are transpiled with the existing Vite transformer, without requiring
 Node's version-specific `stripTypeScriptTypes` API.

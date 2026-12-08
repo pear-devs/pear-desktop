@@ -171,6 +171,87 @@ async function prepareAlignmentSeek() {
   expect(await page.evaluate('harness.model.seeking')).toBe(true);
 }
 
+for (const playerState of [-1, 0, 1, 3, 5]) {
+  test(`native loading pause retains the prefix and later completes handoff (player state ${playerState})`, async () => {
+    await setup();
+    await page.evaluate((state) => {
+      harness.end();
+      harness.next();
+      harness.model.ready = 0;
+      harness.model.paused = true;
+      harness.model.playerState = state;
+      harness.model.clock = 0.01;
+      harness.video.dispatchEvent(new Event('pause'));
+    }, playerState);
+    await page.waitForTimeout(120);
+    expect(await page.evaluate('harness.controller.status().active')).toBe(
+      true,
+    );
+    expect(await page.evaluate('harness.snapshot().prefixes[0].stopped')).toBe(
+      false,
+    );
+    await page.evaluate(
+      'harness.model.paused=false;harness.model.ready=4;harness.model.playerState=1;harness.model.clock=6.4',
+    );
+    await expect
+      .poll(() => page.evaluate('harness.model.seeks.length'))
+      .toBe(1);
+    await page.evaluate('harness.model.clock=7;harness.finishSeek()');
+    await expect
+      .poll(() => page.evaluate("harness.nodes.some(n=>n.kind==='processor')"))
+      .toBe(true);
+    await page.evaluate(
+      "harness.model.clock=7.4;harness.nodes.find(n=>n.kind==='delay').delayTime.value=.2;harness.feedMatches()",
+    );
+    await page.evaluate('harness.model.clock=7.7');
+    await expect
+      .poll(() => page.evaluate('harness.controller.status().successes'))
+      .toBe(1);
+    expect(await page.evaluate('harness.controller.status().fallbacks')).toBe(
+      0,
+    );
+  });
+}
+
+for (const pendingSeek of [false, true])
+  for (const notification of ['event', 'poll']) {
+    test(`an explicit player pause cancels the bridge even during native loading (owned seek ${pendingSeek}, ${notification})`, async () => {
+      await setup();
+      await page.evaluate(
+        'harness.end();harness.next();harness.model.playerState=3',
+      );
+      if (pendingSeek) {
+        await page.evaluate('harness.model.clock=6.4');
+        await expect
+          .poll(() => page.evaluate('harness.model.seeks.length'))
+          .toBe(1);
+      }
+      await page.evaluate(() => {
+        harness.model.ready = 0;
+        harness.model.playerState = 3;
+        harness.model.paused = true;
+        harness.video.dispatchEvent(new Event('pause'));
+      });
+      await page.waitForTimeout(100);
+      expect(await page.evaluate('harness.controller.status().active')).toBe(
+        true,
+      );
+      await page.evaluate((notification) => {
+        harness.model.ready = 0;
+        harness.model.playerState = 2;
+        if (notification === 'event') harness.pause();
+      }, notification);
+      await expect
+        .poll(() => page.evaluate('harness.controller.status().active'))
+        .toBe(false);
+      const result = await page.evaluate(() => harness.snapshot());
+      expect(result.status.active).toBe(false);
+      expect(result.prefixes[0].stopped).toBe(true);
+      expect(result.gate).toBe(1);
+      expect(result.delay).toBe(0);
+    });
+  }
+
 for (const [notification, nearby] of [
   ['seeking', false],
   ['seeked', false],

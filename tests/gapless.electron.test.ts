@@ -363,6 +363,45 @@ test('real Opus prefixes bridge consecutive natural media ends through the origi
   await page.evaluate('harness.controller.stop()');
 });
 
+for (const explicitPause of [false, true]) {
+  test(`delayed native source startup preserves the audible prefix and honors player pause (${explicitPause})`, async () => {
+    const result = await page.evaluate(
+      async ({ modules, explicitPause }) => {
+        const { checkDelayedNativeStartup } = await import(
+          modules['gapless-startup']
+        );
+        return (await checkDelayedNativeStartup(modules, explicitPause)) as {
+          nativePausedDuringLoading: boolean;
+          bridgeActiveDuringLoading: boolean;
+          bridgeEnergy: number;
+          nativeEnergyAfter: number;
+          successes: number;
+          fallbacks: number;
+          pausedAfter: boolean;
+          state: string;
+          differenceMs: number;
+        };
+      },
+      { modules, explicitPause },
+    );
+    expect(result.nativePausedDuringLoading).toBe(true);
+    expect(result.bridgeActiveDuringLoading).toBe(true);
+    expect(result.bridgeEnergy).toBeGreaterThan(1e-5);
+    expect(result.state).toBe('running');
+    if (explicitPause) {
+      expect(result.successes).toBe(0);
+      expect(result.fallbacks).toBe(1);
+      expect(result.pausedAfter).toBe(true);
+    } else {
+      expect(result.successes).toBe(1);
+      expect(result.fallbacks).toBe(0);
+      expect(result.pausedAfter).toBe(false);
+      expect(result.nativeEnergyAfter).toBeGreaterThan(1e-5);
+      expect(Math.abs(result.differenceMs)).toBeLessThan(1.5);
+    }
+  });
+}
+
 for (const [outcome, preparationDelay] of [
   ['pause', 0],
   ['rate', 0],

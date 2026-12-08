@@ -10,6 +10,7 @@ export async function regressionHarness(
     id: 'A',
     order,
     paused: false,
+    playerState: undefined as number | undefined,
     ready: 4,
     seeking: false,
     mediaTime: 100,
@@ -42,6 +43,7 @@ export async function regressionHarness(
   });
   Object.assign(player, {
     getVideoData: () => ({ video_id: model.id }),
+    getPlayerState: () => model.playerState,
     getDuration: () => 200,
     getCurrentTime: () => (model.id === 'A' ? 174 : model.mediaTime - 100),
     preloadVideoByPlayerVars: (vars: { video_id: string }) =>

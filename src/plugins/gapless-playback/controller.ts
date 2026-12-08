@@ -12,7 +12,8 @@ type GaplessPlayer = HTMLElement &
     | 'getDuration'
     | 'getCurrentTime'
     | 'preloadVideoByPlayerVars'
-  >;
+  > &
+  Partial<Pick<MusicPlayer, 'getPlayerState'>>;
 interface Track {
   videoId: string;
   selected?: boolean;
@@ -944,6 +945,27 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       }
     }
 
+    function shouldStopForPause() {
+      if (!video.paused || video.ended) return false;
+      if (!bridging || closing || recovering) return true;
+      // Source replacement and alignment buffering can pause the media element
+      // while the player still intends to play. Its PAUSED state (2) remains
+      // authoritative, including while buffering or an owned seek is pending.
+      let playerState: number | undefined;
+      try {
+        playerState = p.getPlayerState?.();
+      } catch {
+        return true;
+      }
+      if (playerState === 1 || playerState === 3) return false;
+      if (
+        video.readyState < 3 &&
+        (playerState === -1 || playerState === 0 || playerState === 5)
+      )
+        return false;
+      return true;
+    }
+
     const onMedia = ({ type }: Event) => {
       const track = label(p.getVideoData?.()?.video_id);
       if (type === 'seeking' && !ownsSeek()) {
@@ -954,12 +976,11 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         stop('playback rate changed');
         return;
       }
-      // Internal alignment seeks never request pause. Honor an actual pause,
-      // including while the next element is buffering or a seek is pending.
+      // Honor an actual player pause without confusing media startup/buffering
+      // with a user request to stop the independently playing prefix.
       if (
         type === 'pause' &&
-        video.paused &&
-        !video.ended &&
+        shouldStopForPause() &&
         (track === 'current' || (track === 'next' && bridging))
       ) {
         stop('paused');
@@ -1082,7 +1103,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         stop('audio context stopped');
         return;
       }
-      if (bridging && video.paused && !video.ended) {
+      if (bridging && shouldStopForPause()) {
         stop('paused');
         return;
       }
