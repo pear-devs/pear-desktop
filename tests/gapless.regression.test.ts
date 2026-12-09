@@ -657,36 +657,151 @@ for (const state of [
   });
 }
 
-test('a logical re-pause mutes the route during a pending correction', async () => {
+for (const userSeek of ['none', 'late notification', 'while held'] as const) {
+  test(`a logical re-pause preserves the resumed position (${userSeek})`, async () => {
+    await prepareSwitch();
+    const result = await page.evaluate((userSeek) => {
+      harness.model.clock += 0.3;
+      harness.nodes.find((node) => node.kind === 'buffer')!.finish();
+      const before = harness.snapshot();
+      harness.model.playerState = 2;
+      harness.video.dispatchEvent(new Event('pause'));
+      harness.model.playerState = 1;
+      harness.video.dispatchEvent(new Event('play'));
+      harness.video.dispatchEvent(new Event('seeking'));
+      harness.model.clock += 0.01;
+      const armed = harness.snapshot();
+      harness.model.playerState = 2;
+      harness.video.dispatchEvent(new Event('pause'));
+      const paused = harness.snapshot();
+      harness.finishSeek();
+      if (userSeek === 'while held') {
+        harness.video.currentTime = 160;
+        harness.finishSeek();
+      }
+      const completed = harness.snapshot();
+      if (userSeek === 'late notification') harness.model.mediaTime = 160;
+      harness.model.playerState = 1;
+      harness.video.dispatchEvent(new Event('play'));
+      return { before, armed, paused, completed, resumed: harness.snapshot() };
+    }, userSeek);
+    expect(result.armed.gate).toBe(1);
+    expect(result.paused.gate).toBe(0);
+    expect(result.completed.gate).toBe(0);
+    expect(result.resumed.gate).toBe(1);
+    expect(result.resumed.mediaTime).toBeCloseTo(
+      userSeek === 'none' ? result.before.mediaTime - 0.2 : 160,
+      6,
+    );
+  });
+}
+
+test('a delegated media setter cannot release the next output after its watcher is retired', async () => {
+  await prepareSwitch();
+  await page.evaluate(() => {
+    harness.model.clock += 0.3;
+    harness.nodes.find((node) => node.kind === 'buffer')!.finish();
+    const prior = Object.getOwnPropertyDescriptor(
+      harness.video,
+      'currentTime',
+    )!;
+    Object.defineProperty(harness.video, 'currentTime', {
+      configurable: true,
+      get: () => prior.get!.call(harness.video),
+      set: (value) => prior.set!.call(harness.video, value),
+    });
+    harness.model.mediaTime = 274;
+    harness.model.playerTime = 174;
+  });
+  await expect
+    .poll(() => page.evaluate('harness.controller.status().event'))
+    .toBe('ready');
+  const result = await page.evaluate(() => {
+    const start = harness.model.clock;
+    const writes = harness.model.seeks.length;
+    harness.end();
+    harness.model.id = 'C';
+    harness.model.currentSrc = 'fixture:c';
+    harness.model.mediaTime = 200;
+    harness.model.playerTime = 0;
+    harness.model.clock = start + 5.9;
+    harness.feedIdentity();
+    return { writes, after: harness.snapshot() };
+  });
+  expect(result.after.seeks).toHaveLength(result.writes + 1);
+  expect(result.after.status.active).toBe(true);
+  expect(result.after.gate).toBe(0);
+});
+
+test('rates are captured before post-gate handoff bookkeeping', async () => {
+  await prepareSwitch();
+  const result = await page.evaluate(() => {
+    harness.model.clock += 0.1;
+    harness.model.mediaTime += 0.1;
+    harness.video.playbackRate = 2;
+    harness.model.clock += 0.13;
+    harness.model.mediaTime += 0.26;
+    harness.video.playbackRate = 1;
+    const before = harness.snapshot();
+    harness.pause();
+    return { before, paused: harness.snapshot() };
+  });
+  expect(result.before.status.successes).toBe(0);
+  expect(result.before.gate).toBe(1);
+  expect(result.paused.mediaTime).toBeCloseTo(
+    result.before.mediaTime - 0.33,
+    6,
+  );
+  expect(result.paused.gate).toBe(0);
+});
+
+test('a brief faster rate cannot disguise a completed user seek as playback', async () => {
   await prepareSwitch();
   const result = await page.evaluate(() => {
     harness.model.clock += 0.3;
     harness.nodes.find((node) => node.kind === 'buffer')!.finish();
-    const before = harness.snapshot();
+    const writes = [...harness.model.seeks];
     harness.model.playerState = 2;
     harness.video.dispatchEvent(new Event('pause'));
-    harness.model.playerState = 1;
-    harness.video.dispatchEvent(new Event('play'));
-    harness.video.dispatchEvent(new Event('seeking'));
+    harness.video.playbackRate = 4;
     harness.model.clock += 0.01;
-    const armed = harness.snapshot();
-    harness.model.playerState = 2;
-    harness.video.dispatchEvent(new Event('pause'));
-    const paused = harness.snapshot();
-    harness.finishSeek();
-    const completed = harness.snapshot();
-    harness.model.playerState = 1;
-    harness.video.dispatchEvent(new Event('play'));
-    return { before, armed, paused, completed, resumed: harness.snapshot() };
+    harness.video.playbackRate = 1;
+    harness.model.clock += 0.07;
+    harness.model.mediaTime += 0.29;
+    const requested = harness.model.mediaTime;
+    harness.pause();
+    return { requested, writes, paused: harness.snapshot() };
   });
-  expect(result.armed.gate).toBe(1);
-  expect(result.paused.gate).toBe(0);
-  expect(result.completed.gate).toBe(0);
-  expect(result.resumed.gate).toBe(1);
-  expect(result.resumed.mediaTime).toBeCloseTo(
-    result.before.mediaTime - 0.2,
-    6,
-  );
+  expect(result.paused.mediaTime).toBe(result.requested);
+  expect(result.paused.seeks).toEqual(result.writes);
+});
+
+test('a late stop event preceding an observed resumption cannot start pause recovery', async () => {
+  await prepareSwitch();
+  await page.evaluate(() => {
+    harness.model.clock += 0.3;
+    harness.nodes.find((node) => node.kind === 'buffer')!.finish();
+    harness.model.clock += 0.169;
+    harness.model.mediaTime += 0.054;
+  });
+  const beforePoll = await page.evaluate(() => harness.model.readinessReads);
+  await expect
+    .poll(() => page.evaluate('harness.model.readinessReads'))
+    .toBeGreaterThan(beforePoll);
+  const result = await page.evaluate(() => {
+    harness.model.clock += 0.011;
+    harness.model.mediaTime += 0.011;
+    harness.model.playerState = 2;
+    harness.model.paused = true;
+    const position = harness.model.mediaTime;
+    harness.timedEvent('pause', 180);
+    const stale = harness.snapshot();
+    harness.timedEvent('playing', 65);
+    harness.timedEvent('pause', 0);
+    return { position, stale, paused: harness.snapshot() };
+  });
+  expect(result.stale.mediaTime).toBe(result.position);
+  expect(result.paused.mediaTime).toBeCloseTo(result.position - 0.085, 2);
 });
 
 for (const completion of ['seeked', 'timeout'])

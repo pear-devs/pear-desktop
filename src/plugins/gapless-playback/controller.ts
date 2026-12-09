@@ -185,9 +185,10 @@ function watchMediaProperty(
   const set = descriptor?.set;
   if (!get || !set || own?.configurable === false) return;
 
+  let observing = true;
   const observedSet = function (this: HTMLMediaElement, value: number) {
     set.call(this, value);
-    if (this === video) onWrite();
+    if (this === video && observing) onWrite();
   };
 
   try {
@@ -204,9 +205,12 @@ function watchMediaProperty(
   return {
     write: (time: number) => set.call(video, time),
     isWatching: () =>
+      observing &&
       Object.getOwnPropertyDescriptor(video, property)?.set === observedSet,
     restore() {
-      if (!this.isWatching()) return;
+      const installed = this.isWatching();
+      observing = false;
+      if (!installed) return;
       if (own) Object.defineProperty(video, property, own);
       else Reflect.deleteProperty(video, property);
     },
@@ -276,6 +280,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           resource: NativeResource;
           cursor?: NativePosition;
           pause?: NativePause;
+          releasingForSeek?: boolean;
         }
       | undefined;
     let pauseTimeWatch: ReturnType<typeof watchMediaProperty>;
@@ -303,22 +308,20 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         target = id;
         retained = undefined;
         activity = [];
-        rates = [];
+        rates = [{ at: ctx.currentTime, value: video.playbackRate }];
         pauseTimeWatch?.restore();
         pauseTimeWatch = undefined;
-        rateWatch?.restore();
-        rateWatch = undefined;
       },
       retain(p: GaplessPlayer, cursor?: NativePosition, event?: Event) {
         retained = { resource: readNativeResource(video), cursor };
         const start = ctx.currentTime - delay.delayTime.value;
         activity = [{ at: start, value: 1 }];
-        rates = [{ at: start, value: 1 }];
-        pauseTimeWatch = watchMediaProperty(video, 'currentTime', () =>
-          result.release(),
-        );
-        rateWatch = watchMediaProperty(video, 'playbackRate', () =>
-          recordRateChange(ctx.currentTime),
+        if (!rates.length || rates[0].at > start)
+          rates.unshift({ at: start, value: 1 });
+        pauseTimeWatch = watchMediaProperty(
+          video,
+          'currentTime',
+          releaseForSeek,
         );
         updateRetained(p, event);
       },
@@ -368,6 +371,16 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       if (rates.at(-1)?.value !== rate) recordChange(rates, at, rate);
     }
 
+    function rateElapsed(start: number, end: number) {
+      let duration = 0;
+      for (const [i, point] of rates.entries()) {
+        const from = Math.max(start, point.at);
+        const until = Math.min(end, rates[i + 1]?.at ?? end);
+        duration += Math.max(0, until - from) * point.value;
+      }
+      return duration;
+    }
+
     function mediaElapsed(start: number, end: number) {
       let sum = 0;
       for (const [i, state] of activity.entries()) {
@@ -375,11 +388,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         const from = Math.max(start, state.at);
         const until = Math.min(end, activity[i + 1]?.at ?? end);
         if (from >= until) continue;
-        for (const [j, rate] of rates.entries()) {
-          const rateFrom = Math.max(from, rate.at);
-          const rateUntil = Math.min(until, rates[j + 1]?.at ?? until);
-          sum += Math.max(0, rateUntil - rateFrom) * rate.value;
-        }
+        sum += rateElapsed(from, until);
       }
       return sum;
     }
@@ -457,11 +466,24 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       return false;
     }
 
+    function releaseForSeek() {
+      const p = document.querySelector<GaplessPlayer>('#movie_player');
+      if (!retained || !p || video.paused || !playerPaused(p, video)) {
+        result.release();
+        return;
+      }
+      // The seek belongs to the user, but the native pause is still pending.
+      retained.releasingForSeek = true;
+      const now = ctx.currentTime;
+      gate.gain.cancelScheduledValues(now);
+      gate.gain.setValueAtTime(0, now);
+      delay.delayTime.value = 0;
+    }
+
     function updateRetained(p: GaplessPlayer, event?: Event) {
       if (!retained) return;
       const id = p.getVideoData?.()?.video_id;
       if (
-        (video.seeking && !retained.pause?.seek) ||
         video.readyState === 0 ||
         !sameNativeResource(retained.resource, readNativeResource(video)) ||
         (id && target && id !== target)
@@ -470,26 +492,33 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         return;
       }
       const paused = playerPaused(p, video);
-      if (!retained.pause?.seek && !retained.pause?.settled) {
+      if (
+        retained.releasingForSeek ||
+        (video.seeking && !retained.pause?.seek)
+      ) {
+        releaseForSeek();
+        return;
+      }
+      if (
+        !retained.pause?.seek &&
+        (!retained.pause?.settled || retained.pause.held)
+      ) {
         const position = sampleNativePosition(video, ctx);
         const previous = retained.cursor;
         if (previous) {
-          const elapsed = Math.max(
-            position.wallTime - previous.wallTime,
-            position.audioTime - previous.audioTime,
-          );
+          const elapsedWall = position.wallTime - previous.wallTime;
+          const elapsedAudio = position.audioTime - previous.audioTime;
+          const clockDifference = Math.max(0, elapsedWall - elapsedAudio);
           const advance = position.position - previous.position;
-          const maxRate = rates.reduce(
-            (rate, point, i) =>
-              (rates[i + 1]?.at ?? position.audioTime) > previous.audioTime
-                ? Math.max(rate, point.value)
-                : rate,
-            Math.max(previous.rate, position.rate),
-          );
+          const clockAllowance =
+            clockDifference * Math.max(previous.rate, position.rate);
           const possible =
-            previous.advancing || position.advancing ? elapsed * maxRate : 0;
+            previous.advancing || position.advancing
+              ? rateElapsed(previous.audioTime, position.audioTime) +
+                clockAllowance
+              : 0;
           if (advance < -seekTolerance || advance > possible + seekTolerance) {
-            result.release();
+            releaseForSeek();
             return;
           }
         }
@@ -497,17 +526,19 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           const timedStop =
             event?.isTrusted &&
             (event.type === 'pause' || event.type === 'waiting');
+          const stopAt = audioEventTime(position.audioTime, event);
+          const priorPlayback =
+            previous?.advancing && previous.audioTime > stopAt;
           const staleStop =
             timedStop &&
             previous &&
-            position.position - previous.position >
-              mediaElapsed(
-                previous.audioTime,
-                audioEventTime(position.audioTime, event),
-              ) +
-                seekTolerance;
+            (priorPlayback ||
+              position.position - previous.position >
+                mediaElapsed(previous.audioTime, stopAt) + seekTolerance);
           if (event?.isTrusted && event.type === 'play') return;
           trackMotion(position, previous, event);
+          if (staleStop && priorPlayback)
+            recordChange(activity, previous.audioTime, 1);
           if (
             staleStop ||
             (event?.isTrusted && event.type === 'playing' && paused)
@@ -565,7 +596,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
             atSeekTarget(video.currentTime, pause.seek.target)
           )
             pause.seek.sawSeeking = true;
-          else result.release();
+          else releaseForSeek();
           return;
         }
         if (event.type === 'emptied') {
@@ -573,7 +604,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           return;
         }
         if (event.type === 'seeked' && !pause?.seek) {
-          result.release();
+          releaseForSeek();
           return;
         }
         if (event.type === 'seeked' && pause?.seek && !video.seeking) {
@@ -587,16 +618,20 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
               advance < 0 ||
               advance > maxAdvance + seekTolerance)
           ) {
-            result.release();
+            releaseForSeek();
             return;
           }
           pause.seek = undefined;
           pause.settled = true;
+          retained.cursor = sampleNativePosition(video, ctx);
         }
         const p = document.querySelector<GaplessPlayer>('#movie_player');
         if (p) updateRetained(p, event);
       }
     }
+    rateWatch = watchMediaProperty(video, 'playbackRate', () =>
+      recordRateChange(ctx.currentTime),
+    );
     for (const type of controlEvents) video.addEventListener(type, onControl);
     const watch = setInterval(() => {
       const p = document.querySelector<GaplessPlayer>('#movie_player');
