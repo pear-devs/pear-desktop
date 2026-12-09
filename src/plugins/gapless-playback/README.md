@@ -148,8 +148,12 @@ is absent after pause/rate cancellation and completion, and that native output
 has signal after rate cancellation and a completed handoff.
 The synthetic native signal starts at a fixed offset from the bridge; completion
 is also checked after an additional 1.2-second preparation delay.
-Real media-source startup cases hold the next element paused for 1.2 seconds,
-measure prefix output during loading, then verify a matched native handoff or
-an explicit player pause with no additional media pause event.
+The real media-source handoff fixture delays native startup by 1.2 seconds.
+The explicit-pause case changes player intent during that loading period, around
+250 ms, even when the media element emits no additional pause event.
+AudioWorklet measurements check the first audible PCM after held-position seeks,
+including a 225 ms delay in delivering `seeked` and a newer user seek during the
+correction. Separate reload cases cover native seek ordering, temporary track
+ID gaps, startup clamping and temporal URL fragments.
 Test modules are transpiled with the existing Vite transformer, without requiring
 Node's version-specific `stripTypeScriptTypes` API.
