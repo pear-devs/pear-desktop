@@ -18,6 +18,9 @@ export async function checkDelayedNativeStartup(
     | 'held reload restarted during seek'
     | 'held reload replaced by another track'
     | 'player pause before native pause'
+    | 'seek during player pause'
+    | 'seek on resume from player pause'
+    | 'rate change during player pause'
     | 'zero-delay player pause'
     | 'zero-delay player pause without native pause'
     | 'newer held seek'
@@ -642,6 +645,21 @@ export async function checkDelayedNativeStartup(
         controller.status().reason === 'paused',
       'Player pause was not observed',
     );
+    const seekOnResume = variation === 'seek on resume from player pause';
+    const seekWhilePaused =
+      variation === 'seek during player pause' || seekOnResume;
+    const changeRateWhilePaused =
+      variation === 'rate change during player pause';
+    const selectedPosition = 4.25;
+    if (seekWhilePaused || changeRateWhilePaused) {
+      const event = seekWhilePaused ? 'seeked' : 'ratechange';
+      const changed = new Promise<void>((resolve) => {
+        video.addEventListener(event, () => resolve(), { once: true });
+      });
+      if (seekWhilePaused) video.currentTime = selectedPosition;
+      else video.playbackRate = 1.5;
+      await changed;
+    }
     const mutedFrom = await mark();
     const untilAudioTime = context.currentTime + 0.14;
     await until(
@@ -651,18 +669,73 @@ export async function checkDelayedNativeStartup(
     const mutedTo = await mark();
     const nativeWasPlaying = !video.paused;
     video.pause();
-    const pcm = (await read()).subarray(mutedFrom * 128, mutedTo * 128);
+    const resumeBlock = await mark();
+    let selection = selectedPosition;
+    let completionBlock: number | undefined;
+    const completion = seekOnResume
+      ? new Promise<void>((resolve) => {
+          const defer = (event: Event) => {
+            if (video.seeking) return;
+            video.removeEventListener('seeked', defer, true);
+            event.stopImmediatePropagation();
+            void (async () => {
+              await wait(225);
+              completionBlock = await mark();
+              video.dispatchEvent(new Event('seeked'));
+              resolve();
+            })();
+          };
+          video.addEventListener('seeked', defer, true);
+        })
+      : undefined;
     model.state = 1;
+    if (seekOnResume) {
+      selection = 4.75;
+      video.currentTime = selection;
+    }
     await video.play();
+    await completion;
     await until(
       () => !controller.status().active && energy() > 1e-5,
       'Native audio did not resume after the player pause',
     );
+    let firstResumed: number | undefined;
+    if (seekWhilePaused)
+      await until(
+        () => video.currentTime >= selection + 0.08,
+        'Selected media did not resume',
+      );
+    const pcm = await read();
+    let audibleBlock: number | undefined;
+    if (seekWhilePaused) {
+      let block = resumeBlock;
+      while (
+        block * 128 < pcm.length &&
+        !pcm
+          .subarray(block * 128, (block + 1) * 128)
+          .some((sample) => Math.abs(sample) > 1e-4)
+      )
+        block++;
+      const match = matchWaveform(
+        samples,
+        pcm.subarray((block + 1) * 128, (block + 4) * 128),
+        selection,
+        context.sampleRate,
+      );
+      if (match) firstResumed = (match.at - 128) / context.sampleRate;
+      audibleBlock = block;
+    }
     return {
       prefixWasActive: beforePause.event === 'bridge-start',
       nativeWasPlaying,
       mutedBlocks: mutedTo - mutedFrom,
-      audibleSamples: pcm.filter((sample) => Math.abs(sample) > 1e-4).length,
+      audibleSamples: pcm
+        .subarray(mutedFrom * 128, mutedTo * 128)
+        .filter((sample) => Math.abs(sample) > 1e-4).length,
+      firstResumed,
+      completionBlock,
+      audibleBlock,
+      rateAfterResume: video.playbackRate,
       resumed: !video.paused,
     };
   }
@@ -702,7 +775,11 @@ export async function checkDelayedNativeStartup(
       },
       Math.max(0, 1200 - (performance.now() - loadStartedAt!)),
     );
-    const logicalPause = variation === 'player pause before native pause';
+    const logicalPause =
+      variation === 'player pause before native pause' ||
+      variation === 'seek during player pause' ||
+      variation === 'seek on resume from player pause' ||
+      variation === 'rate change during player pause';
     const pauseBeforeNativePause = logicalPause
       ? await measurePauseBeforeNativePause()
       : undefined;

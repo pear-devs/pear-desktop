@@ -409,40 +409,60 @@ for (const explicitPause of [false, true]) {
   });
 }
 
-test('player pause mutes the prefix and native PCM before the media element pauses', async () => {
-  const fixture = 'http://127.0.0.1/gapless-audio-fixture';
-  await page.route(fixture, (route) =>
-    route.fulfill({
-      contentType: 'text/html',
-      body: '<title>Gapless logical pause PCM fixture</title>',
-    }),
-  );
-  await page.goto(fixture);
-  const result = await page.evaluate(async (modules) => {
-    const { checkDelayedNativeStartup } = await import(
-      modules['gapless-startup']
+for (const variation of [
+  'player pause before native pause',
+  'seek during player pause',
+  'seek on resume from player pause',
+  'rate change during player pause',
+] as const) {
+  test(`player pause mutes the prefix and native PCM (${variation})`, async () => {
+    const fixture = 'http://127.0.0.1/gapless-audio-fixture';
+    await page.route(fixture, (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        body: '<title>Gapless logical pause PCM fixture</title>',
+      }),
     );
-    return (
-      await checkDelayedNativeStartup(
-        modules,
-        false,
-        undefined,
-        'player pause before native pause',
-      )
-    ).pauseBeforeNativePause as {
-      prefixWasActive: boolean;
-      nativeWasPlaying: boolean;
-      mutedBlocks: number;
-      audibleSamples: number;
-      resumed: boolean;
-    };
-  }, modules);
-  expect(result.prefixWasActive).toBe(true);
-  expect(result.nativeWasPlaying).toBe(true);
-  expect(result.mutedBlocks).toBeGreaterThan(20);
-  expect(result.audibleSamples).toBe(0);
-  expect(result.resumed).toBe(true);
-});
+    await page.goto(fixture);
+    const result = await page.evaluate(
+      async ({ modules, variation }) => {
+        const { checkDelayedNativeStartup } = await import(
+          modules['gapless-startup']
+        );
+        return (
+          await checkDelayedNativeStartup(modules, false, undefined, variation)
+        ).pauseBeforeNativePause as {
+          prefixWasActive: boolean;
+          nativeWasPlaying: boolean;
+          mutedBlocks: number;
+          audibleSamples: number;
+          firstResumed?: number;
+          completionBlock?: number;
+          audibleBlock?: number;
+          rateAfterResume: number;
+          resumed: boolean;
+        };
+      },
+      { modules, variation },
+    );
+    expect(result.prefixWasActive).toBe(true);
+    expect(result.nativeWasPlaying).toBe(true);
+    expect(result.mutedBlocks).toBeGreaterThan(20);
+    expect(result.audibleSamples).toBe(0);
+    expect(result.resumed).toBe(true);
+    expect(result.rateAfterResume).toBe(
+      variation === 'rate change during player pause' ? 1.5 : 1,
+    );
+    if (variation === 'seek during player pause')
+      expect(result.firstResumed).toBeCloseTo(4.25, 2);
+    if (variation === 'seek on resume from player pause') {
+      expect(result.firstResumed).toBeCloseTo(4.75, 2);
+      expect(result.audibleBlock).toBeGreaterThanOrEqual(
+        result.completionBlock!,
+      );
+    }
+  });
+}
 
 for (const { pauseMs, variation } of [
   { pauseMs: 100, variation: undefined },
