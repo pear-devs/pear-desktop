@@ -21,9 +21,11 @@ least five seconds of prefix playback. Both gain gates are scheduled on the same
 audio clock. The previous track's delayed tail drains before changing the next
 track's native delay. Post-seek analysis waits for queued pre-seek input blocks to drain, measured from
 the owned seek completing rather than only from its assignment.
-An internal seek is recognized by its requested media-time target. A newer
-external seek cancels the bridge and recovery without rewriting the user's
-position, including when only the final `seeked` event is delivered.
+While a seek is pending, the media position must match the requested target.
+When the media element leaves `seeking`, the controller also checks elapsed
+time and the player clock so that playback advancing before `seeked` can still
+complete the internal seek. A newer external seek cancels the bridge and
+recovery without rewriting the user's position.
 During a bridge, a paused media element can still belong to a player that is
 playing or buffering. The controller uses the optional player-state API to keep
 the prefix audible through that loading interval. A player PAUSED state remains

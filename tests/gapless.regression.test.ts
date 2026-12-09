@@ -171,6 +171,56 @@ async function prepareAlignmentSeek() {
   expect(await page.evaluate('harness.model.seeking')).toBe(true);
 }
 
+for (const completion of ['poll', 'seeked'] as const) {
+  test(`playback advancing before seek completion keeps the bridge (${completion})`, async () => {
+    await prepareAlignmentSeek();
+    await page.evaluate(() => {
+      harness.video.dispatchEvent(new Event('seeking'));
+    });
+    if (completion === 'poll') {
+      // The media clock advances while the player still reports the seek target.
+      await page.waitForTimeout(730);
+      await page.evaluate(() => {
+        harness.model.playerTime = harness.model.mediaTime - 100;
+        harness.model.mediaTime += 0.709;
+        harness.model.seeking = false;
+      });
+      await expect
+        .poll(() =>
+          page.evaluate("harness.nodes.some(n=>n.kind==='processor')"),
+        )
+        .toBe(true);
+    } else {
+      // Playback resumes before a delayed seeked handler reads both clocks.
+      await page.evaluate(() => {
+        harness.model.seeking = false;
+      });
+      await page.waitForTimeout(120);
+      await page.evaluate(() => {
+        harness.model.mediaTime += 0.096;
+      });
+    }
+    await page.evaluate('harness.model.clock=7;harness.finishSeek()');
+    await expect
+      .poll(() => page.evaluate("harness.nodes.some(n=>n.kind==='processor')"))
+      .toBe(true);
+    await page.evaluate('harness.feedMatches()');
+    expect(await page.evaluate('harness.controller.status().event')).toBe(
+      'bridge-start',
+    );
+    await page.evaluate(
+      "harness.model.clock=7.4;harness.nodes.find(n=>n.kind==='delay').delayTime.value=.2;harness.feedMatches();harness.model.clock=7.7",
+    );
+    await expect
+      .poll(() => page.evaluate('harness.controller.status().successes'))
+      .toBe(1);
+    expect(await page.evaluate('harness.controller.status().fallbacks')).toBe(
+      0,
+    );
+    expect(await page.evaluate('harness.model.seeks.length')).toBe(1);
+  });
+}
+
 for (const playerState of [-1, 0, 1, 3, 5]) {
   test(`native loading pause retains the prefix and later completes handoff (player state ${playerState})`, async () => {
     await setup();
@@ -258,12 +308,19 @@ for (const [notification, nearby] of [
   ['prefix-ended', false],
   ['poll', false],
   ['seeking', true],
+  ['seeked', true],
 ] as const) {
   test(`external seek superseding alignment preserves the user position (${notification}, ${nearby ? 'nearby' : 'distant'})`, async () => {
     await prepareAlignmentSeek();
+    if (nearby) {
+      // Make the assignment old enough that elapsed time alone could accept a
+      // nearby user seek. The original target was still pending just before it.
+      await page.waitForTimeout(120);
+    }
     const target = await page.evaluate(
       ({ notification, nearby }) => {
         const target = nearby ? harness.model.mediaTime + 0.1 : 160;
+        if (nearby) harness.video.dispatchEvent(new Event('seeking'));
         harness.video.currentTime = target;
         if (notification === 'seeking')
           harness.video.dispatchEvent(new Event('seeking'));
