@@ -11,8 +11,11 @@ export async function regressionHarness(
     id: 'A',
     order,
     paused: false,
+    ended: false,
+    currentSrc: 'fixture:a',
     playerState: undefined as number | undefined,
     ready: 4,
+    seekableStart: 0,
     seekableEnd: 300,
     seekableReads: 0,
     seeking: false,
@@ -33,14 +36,16 @@ export async function regressionHarness(
   document.body.append(queue);
   Object.defineProperties(video, {
     paused: { configurable: true, get: () => model.paused },
+    ended: { configurable: true, get: () => model.ended },
+    currentSrc: { configurable: true, get: () => model.currentSrc },
     readyState: { configurable: true, get: () => model.ready },
     seekable: {
       configurable: true,
       get: () => {
         model.seekableReads++;
         return {
-          length: model.seekableEnd > 0 ? 1 : 0,
-          start: () => 0,
+          length: model.seekableEnd > model.seekableStart ? 1 : 0,
+          start: () => model.seekableStart,
           end: () => model.seekableEnd,
         };
       },
@@ -100,6 +105,7 @@ export async function regressionHarness(
     }
   }
   type ProcessEvent = {
+    playbackTime: number;
     inputBuffer: { getChannelData(channel: number): Float32Array };
   };
   class Node {
@@ -213,6 +219,8 @@ export async function regressionHarness(
     },
     next() {
       model.id = 'B';
+      model.currentSrc = 'fixture:b';
+      model.ended = false;
       model.mediaTime = 100;
     },
     pause() {
@@ -223,7 +231,11 @@ export async function regressionHarness(
       model.seeking = false;
       video.dispatchEvent(new Event('seeked'));
     },
-    feedMatches(nativeOffset: number | null = 0, count = 24) {
+    feedMatches(
+      nativeOffset: number | null = 0,
+      count = 24,
+      playbackTime = model.clock,
+    ) {
       const monitor = nodes.find((n) => n.kind === 'processor');
       if (!monitor?.onaudioprocess) throw new Error('No monitor');
       const stride = Math.max(1, Math.round(audioSampleRate / 6000));
@@ -238,6 +250,7 @@ export async function regressionHarness(
           : samples.slice(nativeAt, nativeAt + 2048);
       for (let i = 0; i < count; i++)
         monitor.onaudioprocess({
+          playbackTime,
           inputBuffer: {
             getChannelData: (channel: number) =>
               channel === 0 ? probe : native,

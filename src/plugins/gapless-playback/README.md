@@ -20,8 +20,10 @@ Handoff requires 24 recent, unambiguous matching analysis windows, an offset
 below 1.5 ms, and at least five seconds of prefix playback. The evidence window
 is 1.8 seconds at typical sample rates and grows with the analysis block interval
 at lower rates. Both gain gates are scheduled on the same audio clock. If native
-playback buffers during a scheduled switch, the prefix stays open and alignment
-starts again. The previous track's delayed tail drains before changing the next
+playback buffers, the controller discards earlier alignment evidence and waits
+for queued audio blocks to drain before comparing again. A pending switch is
+cancelled so the available prefix stays audible. The previous track's delayed
+tail drains before changing the next
 track's native delay. Post-seek analysis waits for queued pre-seek input blocks to drain, measured from
 the owned seek completing rather than only from its assignment.
 While a seek is pending, the media position must match the requested target.
@@ -32,17 +34,21 @@ playback that has already advanced before `seeked` is handled.
 During a bridge, a paused media element can still belong to a player that is
 playing or buffering. The controller uses the optional player-state API to keep
 the prefix audible through that loading interval. A player PAUSED state remains
-an immediate cancellation, including when the element was already paused and
-there is no second pause event. Missing/unknown state retains strict cancellation.
+authoritative. The controller checks it on media events or the next polling
+tick, even when `video.paused` has not yet changed. Missing/unknown state still
+cancels a paused media element.
 Temporary sources, analysis nodes and network observers are
 released after handoff. A scheduled switch is counted as successful only after
 it completes. Cancelling an attempt cancels its gate schedule and restores native
 output. The native delay-to-analysis input edge is removed independently before
 releasing output, on both completion and cancellation. If the prefix runs out
 before alignment, the controller remembers how much played and waits for the
-native seekable range and any alignment seek to finish. It then reconciles the
-native per-song position before unmuting, with a one-second timeout for that
-recovery seek. A startup delay can still leave a pause after the prefix ends.
+incoming media and its seekable range. Replacing the media on the same element
+discards outstanding seeks for the old resource and keeps the heard position.
+The controller waits for a recovery seek to complete for up to one second. If
+native playback is available but it cannot recover the heard position, it opens
+the native output within one second of observing playable media. A startup delay
+can still leave a pause after the prefix ends.
 Disabling restores unity native gain and zero delay; the
 transparent per-source routing remains until the requested restart.
 

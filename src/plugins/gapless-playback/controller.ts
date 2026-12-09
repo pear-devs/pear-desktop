@@ -65,6 +65,7 @@ interface PendingSeek {
 interface PrefixRecovery {
   heard: number;
   seekDeadline?: number;
+  playableDeadline?: number;
 }
 interface CapturedRequest {
   url: string;
@@ -82,6 +83,7 @@ type MediaRequest = CapturedRequest | Continuation;
 const seekTolerance = 0.02;
 const analysisFrames = 2048;
 const transitionTimeoutMs = 150000;
+const recoveryTimeoutMs = 1000;
 
 function atSeekTarget(position: number, target: number) {
   // Allow ordinary media-time rounding, not a different requested position.
@@ -328,6 +330,9 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       source: AudioBufferSourceNode | undefined,
       gain: GainNode | undefined;
     let bridgeAt = 0;
+    let outgoingEnd = 0;
+    let resourceSrc = '';
+    let resourceReplaced = false;
     let decodedBytes = 0,
       decoding = false,
       retriedDecode = false;
@@ -353,6 +358,8 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     let switchAt: number | undefined;
     let pendingHandoff: Record<string, number> | undefined;
     let recovery: PrefixRecovery | undefined;
+    let drainOnResume = false;
+    let drainUntil = -Infinity;
     let lastAdjust = -Infinity,
       corrections = 0;
     const events: Diagnostic[] = [];
@@ -847,7 +854,8 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       }
     }
 
-    function compare({ inputBuffer }: AudioProcessingEvent) {
+    function compare({ inputBuffer, playbackTime }: AudioProcessingEvent) {
+      syncNativeResource();
       if (pendingSeek && !ownsSeek()) {
         stop('external seek');
         return;
@@ -860,9 +868,19 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         !output ||
         !clip ||
         !bridgeGate ||
-        video.paused ||
-        video.seeking ||
-        video.readyState < 3 ||
+        !nativeReady()
+      )
+        return;
+      if (drainOnResume) {
+        drainOnResume = false;
+        const queuedAnalysis = 2 * analysisInterval;
+        drainUntil =
+          ctx.currentTime +
+          Math.max(0.3, output.delay.delayTime.value + queuedAnalysis);
+      }
+      if (
+        ctx.currentTime < drainUntil ||
+        playbackTime < drainUntil ||
         ctx.currentTime - lastAdjust < 0.3
       )
         return;
@@ -924,9 +942,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         switchAt != null ||
         recovery ||
         terminal ||
-        video.paused ||
-        video.seeking ||
-        video.readyState < 3
+        !nativeReady()
       )
         return;
       const near = ctx.currentTime - bridgeAt;
@@ -991,10 +1007,13 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       reference = sample(clip.getChannelData(0));
       const tail = usingOutput ? output.delay.delayTime.value : 0;
       bridgeAt = ctx.currentTime + tail;
+      outgoingEnd = video.currentTime;
+      resourceSrc = video.currentSrc;
       output.gate.gain.cancelScheduledValues(ctx.currentTime);
       output.gate.gain.setValueAtTime(0, bridgeAt);
       source.onended = () => {
         if (terminal) return;
+        syncNativeResource();
         if (switchAt != null && ctx.currentTime >= switchAt && nativeReady())
           completeHandoff();
         else reconcileNative();
@@ -1013,9 +1032,22 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       stop('waveform transition complete');
     }
 
-    function nativeReady() {
+    function hasNextMedia() {
+      // The queue can announce the next ID while the outgoing media still
+      // exposes its seekable ranges. A reused MediaSource can also advance
+      // into the next song without replacing its URL.
+      return (
+        !video.ended &&
+        video.readyState >= 1 &&
+        label(p.getVideoData()?.video_id) === 'next' &&
+        (resourceReplaced || video.currentTime > outgoingEnd + seekTolerance)
+      );
+    }
+
+    function nativePlayable() {
       return (
         !video.paused &&
+        !video.ended &&
         !video.seeking &&
         video.readyState >= 3 &&
         video.playbackRate === 1 &&
@@ -1024,8 +1056,14 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       );
     }
 
-    function cancelScheduledHandoff() {
-      if (switchAt == null || nativeReady()) return;
+    function nativeReady() {
+      return nativePlayable() && hasNextMedia();
+    }
+
+    function invalidateAlignment() {
+      alignedWindows.length = 0;
+      if (monitor) drainOnResume = true;
+      if (switchAt == null) return;
       const now = ctx.currentTime;
       bridgeGate?.gain.cancelScheduledValues(now);
       bridgeGate?.gain.setValueAtTime(1, now);
@@ -1033,8 +1071,32 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       output?.gate.gain.setValueAtTime(0, now);
       switchAt = undefined;
       pendingHandoff = undefined;
-      alignedWindows.length = 0;
-      lastAdjust = now;
+    }
+
+    function replaceNativeResource() {
+      resourceSrc = video.currentSrc;
+      resourceReplaced = true;
+      pendingSeek = undefined;
+      seekAt = undefined;
+      seekDone = false;
+      corrections = 0;
+      if (recovery) {
+        recovery.seekDeadline = undefined;
+        recovery.playableDeadline = undefined;
+      }
+      invalidateAlignment();
+    }
+
+    function syncNativeResource() {
+      if (!bridging) return;
+      if (
+        video.currentSrc !== resourceSrc ||
+        (pendingSeek &&
+          video.readyState === 0 &&
+          !video.seeking &&
+          video.currentTime === 0)
+      )
+        replaceNativeResource();
     }
 
     function reconcileNative() {
@@ -1077,15 +1139,15 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       }
       // The native player may still be buffering, or finishing an earlier
       // alignment seek. Do not overwrite that request while it is pending.
-      if (
-        pendingSeek ||
-        video.readyState < 1 ||
-        label(p.getVideoData()?.video_id) !== 'next'
-      )
+      if (pendingSeek || !hasNextMedia()) {
+        releasePlayableNative(recovery);
         return;
+      }
       const nativeTime = p.getCurrentTime();
-      if (!Number.isFinite(nativeTime) || !Number.isFinite(video.currentTime))
+      if (!Number.isFinite(nativeTime) || !Number.isFinite(video.currentTime)) {
+        if (nativeReady()) stop('native position unavailable');
         return;
+      }
       const { heard } = recovery;
       if (Math.abs(nativeTime - heard) < 0.002) {
         if (nativeReady()) stop('native position fallback');
@@ -1097,16 +1159,31 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       for (let i = 0; i < ranges.length; i++) {
         if (target < ranges.start(i) || target > ranges.end(i)) continue;
         seekDone = false;
-        recovery.seekDeadline = time() + 1000;
+        recovery.seekDeadline = time() + recoveryTimeoutMs;
         if (!seekNative(target)) return;
         add('fallback-seek', { heardSeconds: heard });
         return;
       }
+      // Do not mute a playable source for the transition timeout when the
+      // heard position cannot be reached by a seek.
+      releasePlayableNative(recovery, nativeTime >= heard);
+    }
+
+    function releasePlayableNative(
+      request: PrefixRecovery,
+      positionReached = false,
+    ) {
+      if (nativePlayable()) {
+        const now = time();
+        request.playableDeadline ??= now + recoveryTimeoutMs;
+        if (positionReached || now >= request.playableDeadline)
+          stop('native position unavailable');
+      }
     }
 
     function shouldStopForPause() {
-      if (!video.paused || video.ended) return false;
-      if (!bridging) return true;
+      const mediaPaused = video.paused && !video.ended;
+      if (!bridging) return mediaPaused;
       // Source replacement and alignment buffering can pause the media element
       // while the player still intends to play. Its PAUSED state (2) remains
       // authoritative, including while buffering or an owned seek is pending.
@@ -1114,8 +1191,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       try {
         playerState = p.getPlayerState?.();
       } catch {
-        return true;
+        return mediaPaused;
       }
+      if (playerState === 2) return true;
+      if (!mediaPaused) return false;
       if (playerState === 1 || playerState === 3) return false;
       if (
         video.readyState < 3 &&
@@ -1127,7 +1206,12 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
 
     const onMedia = ({ type }: Event) => {
       const track = label(p.getVideoData?.()?.video_id);
-      if (type === 'waiting' || type === 'emptied') cancelScheduledHandoff();
+      if (type === 'emptied') {
+        if (bridging) replaceNativeResource();
+        return;
+      }
+      syncNativeResource();
+      if (type === 'waiting') invalidateAlignment();
       if (type === 'seeking') {
         if (!pendingSeek || pendingSeek.sawSeeking || !ownsSeek()) {
           stop('external seek');
@@ -1149,7 +1233,8 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         stop('paused');
         return;
       }
-      if (type === 'pause') cancelScheduledHandoff();
+      if (type === 'pause' && switchAt != null && !nativeReady())
+        invalidateAlignment();
       if (type === 'ended' && track === 'current' && ended == null) {
         ended = time();
         try {
@@ -1160,6 +1245,8 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       }
     };
     const onSeeked = () => {
+      syncNativeResource();
+      if (!pendingSeek && resourceReplaced && video.readyState === 0) return;
       if (!ownsSeek()) {
         stop('external seek');
         return;
@@ -1244,6 +1331,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         return;
       }
       if (output) output.refresh();
+      syncNativeResource();
       if (
         (pendingSeek && !ownsSeek()) ||
         (recovery && video.seeking && !pendingSeek)
@@ -1277,7 +1365,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         recoverPosition();
         return;
       }
-      cancelScheduledHandoff();
+      if (switchAt != null && !nativeReady()) invalidateAlignment();
       if (switchAt != null && ctx.currentTime >= switchAt + 0.12) {
         completeHandoff();
         return;

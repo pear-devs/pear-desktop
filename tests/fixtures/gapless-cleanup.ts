@@ -19,6 +19,7 @@ export async function checkAnalysisCleanup(
   document.body.append(queue);
   const model = { id: 'A', paused: false, seeking: false, time: 0, seeks: 0 };
   Object.defineProperties(video, {
+    currentSrc: { get: () => `fixture:${model.id}` },
     paused: { get: () => model.paused },
     readyState: { get: () => 4 },
     seeking: { get: () => model.seeking },
