@@ -50,7 +50,10 @@ automatic restart only once the media element is playing. Once a native seek rep
 startup request, later requests take precedence even at the original startup
 position. A seek observed during
 a temporary track ID gap is retained until the same track is confirmed. On
-resume the route opens at the saved point. A different track drops it.
+resume a held-position correction pins the native playback rate at zero and
+keeps the gate closed until the seek settles. This lets old PCM drain without
+losing the first samples at the new position. The gate opens before releasing
+the native clock at the user's playback rate. A different track drops the saved point.
 The previous track's delayed tail drains before changing the next track's
 native delay. Post-seek analysis
 waits for queued input to drain from the time the owned seek completes.

@@ -12,6 +12,8 @@ export async function checkDelayedNativeStartup(
     | 'batched rates'
     | 'batched pauses'
     | 'held reload'
+    | 'held reload with delayed seeked'
+    | 'held reload superseded during seek'
     | 'newer held seek'
     | 'seek before playing'
     | 'seek before playing without startup seek'
@@ -63,6 +65,8 @@ export async function checkDelayedNativeStartup(
     seekBeforePlaying ||
     seekDuringLoad ||
     variation === 'held reload' ||
+    variation === 'held reload with delayed seeked' ||
+    variation === 'held reload superseded during seek' ||
     variation === 'newer held seek' ||
     fragment != null;
   const nativeDuration =
@@ -233,16 +237,17 @@ export async function checkDelayedNativeStartup(
     if (variation === 'rapid resume') {
       // Briefly withhold a seekable range so the audio around the pause can be
       // identified independently of how fast the native decoder seeks.
-      const availableAt = performance.now() + 45;
+      let availableAt: number | undefined;
       const nativeSeekable = Object.getOwnPropertyDescriptor(
         HTMLMediaElement.prototype,
         'seekable',
       )!.get!;
       Object.defineProperty(video, 'seekable', {
-        get: () =>
-          performance.now() < availableAt
-            ? { length: 0 }
-            : nativeSeekable.call(video),
+        get: () => {
+          const now = performance.now();
+          availableAt ??= now + 45;
+          return now < availableAt ? { length: 0 } : nativeSeekable.call(video);
+        },
       });
       video.addEventListener(
         'seeked',
@@ -430,20 +435,55 @@ export async function checkDelayedNativeStartup(
         'No rapid resume during seeked dispatch',
       );
     const silence = energy();
+    const mark = () =>
+      new Promise<number>((resolve) => {
+        capture.port.onmessage = ({ data }) => resolve(data);
+        capture.port.postMessage('mark');
+      });
     // Mark the captured PCM stream before asking the renderer to resume.
-    const resumeBlock = heldReload
-      ? await new Promise<number>((resolve) => {
-          capture.port.onmessage = ({ data }) => resolve(data);
-          capture.port.postMessage('mark');
-        })
-      : undefined;
+    const resumeBlock = heldReload ? await mark() : undefined;
     const beforeResume = video.currentTime;
     const playsBeforeResume = playingAfterReload;
     const pausedBeforeResume = video.paused;
+    let completionBlock: number | undefined;
+    let positionWhileNotificationDelayed: number | undefined;
+    const delaySeeked =
+      variation === 'held reload with delayed seeked' ||
+      variation === 'held reload superseded during seek';
+    const correctionCompleted = delaySeeked
+      ? new Promise<void>((resolve) => {
+          if (variation === 'held reload superseded during seek') {
+            video.addEventListener(
+              'seeking',
+              () => {
+                selected = 118.25;
+                video.currentTime = selected;
+              },
+              { capture: true, once: true },
+            );
+          }
+          const delayNotification = (event: Event) => {
+            if (video.seeking) return;
+            video.removeEventListener('seeked', delayNotification, true);
+            event.stopImmediatePropagation();
+            void (async () => {
+              // Chromium has settled the seek. Only its notification to the
+              // controller is delayed, meanwhile the audio thread keeps rendering.
+              await wait(225);
+              positionWhileNotificationDelayed = video.currentTime;
+              completionBlock = await mark();
+              video.dispatchEvent(new Event('seeked'));
+              resolve();
+            })();
+          };
+          video.addEventListener('seeked', delayNotification, true);
+        })
+      : undefined;
     model.state = 1;
     if (variation === 'faster' || variation === 'slower')
       video.playbackRate = 1;
     await (resumed ?? video.play());
+    await correctionCompleted;
     await wait(480);
     const pcm = await new Promise<Float32Array>((resolve) => {
       capture.port.onmessage = ({ data }) => resolve(data);
@@ -515,6 +555,9 @@ export async function checkDelayedNativeStartup(
       eventsBeforeMetadata,
       firstAudibleBlock: audibleAgain,
       resumeBlock,
+      completionBlock,
+      positionWhileNotificationDelayed,
+      playbackRateAfterResume: video.playbackRate,
     };
   }
   let resumeTimer: ReturnType<typeof setTimeout> | undefined;

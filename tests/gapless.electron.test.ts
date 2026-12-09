@@ -454,6 +454,8 @@ for (const { pauseMs, variation } of [
 
 for (const { variation, selected } of [
   { variation: 'held reload', selected: 115 },
+  { variation: 'held reload with delayed seeked', selected: 115 },
+  { variation: 'held reload superseded during seek', selected: 118.25 },
   { variation: 'newer held seek', selected: 118.25 },
   { variation: 'seek before playing', selected: 168 },
   { variation: 'seek before playing without startup seek', selected: 168 },
@@ -493,6 +495,9 @@ for (const { variation, selected } of [
           silence: number;
           firstAudibleBlock: number;
           resumeBlock: number;
+          completionBlock?: number;
+          positionWhileNotificationDelayed?: number;
+          playbackRateAfterResume: number;
         };
       },
       { modules, variation },
@@ -514,9 +519,23 @@ for (const { variation, selected } of [
         variation === 'repeated fragment startup' ? 25 : 15;
       expect(result.beforeResume).toBeGreaterThan(fragmentPosition);
       expect(result.beforeResume).toBeLessThan(fragmentPosition + 1);
+    } else if (variation === 'held reload superseded during seek') {
+      expect(result.beforeResume).toBeGreaterThan(115.15);
+      expect(result.beforeResume).toBeLessThan(selected);
     } else expect(result.beforeResume - selected).toBeGreaterThan(0.15);
     expect(result.silence).toBeLessThan(1e-6);
     expect(result.firstAudibleBlock).toBeGreaterThanOrEqual(result.resumeBlock);
+    if (
+      variation === 'held reload with delayed seeked' ||
+      variation === 'held reload superseded during seek'
+    ) {
+      expect(result.completionBlock).toBeGreaterThan(result.resumeBlock);
+      expect(result.firstAudibleBlock).toBeGreaterThanOrEqual(
+        result.completionBlock!,
+      );
+      expect(result.positionWhileNotificationDelayed).toBeCloseTo(selected, 6);
+      expect(result.playbackRateAfterResume).toBe(1);
+    }
     expect(Math.abs(result.firstResumed - selected)).toBeLessThan(0.015);
   });
 }
