@@ -457,6 +457,9 @@ for (const { variation, selected } of [
   { variation: 'newer held seek', selected: 118.25 },
   { variation: 'seek before playing', selected: 168 },
   { variation: 'seek before playing without startup seek', selected: 168 },
+  { variation: 'seek during startup', selected: 168 },
+  { variation: 'seek without track id', selected: 168 },
+  { variation: 'fragment startup', selected: 115 },
 ] as const) {
   test(`same-track reload resumes audible PCM at the user's ${selected}s seek (${variation})`, async () => {
     const fixture = 'http://127.0.0.1/gapless-audio-fixture';
@@ -491,6 +494,9 @@ for (const { variation, selected } of [
       expect(result.playsBeforeResume).toBe(0);
       expect(result.pausedBeforeResume).toBe(true);
       expect(result.beforeResume).toBeCloseTo(168, 6);
+    } else if (variation === 'fragment startup') {
+      expect(result.beforeResume).toBeGreaterThan(15);
+      expect(result.beforeResume).toBeLessThan(16);
     } else expect(result.beforeResume - selected).toBeGreaterThan(0.15);
     expect(result.silence).toBeLessThan(1e-6);
     expect(result.firstAudibleBlock).toBeGreaterThanOrEqual(result.resumeBlock);
