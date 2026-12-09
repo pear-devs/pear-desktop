@@ -142,16 +142,32 @@ function sameNativeResource(a: NativeResource, b: NativeResource) {
   return a.url === b.url && a.provider === b.provider;
 }
 
-function fragmentStart(url: string) {
-  const hash = url.indexOf('#');
-  if (hash === -1) return 0;
-  const time = new URLSearchParams(url.slice(hash + 1)).get('t');
-  const start = time?.replace(/^npt:/, '').split(',')[0];
-  if (!start || !/^(?:\d+:){0,2}\d+(?:\.\d+)?$/.test(start)) return 0;
-  return start.split(':').reduce((seconds, part) => {
+function fragmentTime(time: string) {
+  if (!/^(?:(?:\d+:)?[0-5]\d:[0-5]\d|\d+)(?:\.\d*)?$/.test(time)) return;
+  const parts = time.split(':');
+  if (Number(parts[0].split('.')[0]) > 2147483647) return;
+  return parts.reduce((seconds, part) => {
     const shifted = seconds * 60;
     return shifted + Number(part);
   }, 0);
+}
+
+function fragmentStart(url: string) {
+  const hash = url.indexOf('#');
+  if (hash === -1) return 0;
+  // Chromium uses the last valid temporal range, including a trailing decimal.
+  const times = new URLSearchParams(url.slice(hash + 1)).getAll('t').reverse();
+  for (const time of times) {
+    const range = time.replace(/^npt:/, '').split(',');
+    if (range.length > 2) continue;
+    const start =
+      range[0] === '' && range.length === 2 ? 0 : fragmentTime(range[0]);
+    if (start == null) continue;
+    if (range.length === 1) return start;
+    const end = fragmentTime(range[1]);
+    if (end != null && start < end) return start;
+  }
+  return 0;
 }
 
 function seekableStartupPosition(video: HTMLVideoElement, requested: number) {
@@ -557,17 +573,21 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       event?: Event,
     ) {
       const resource = readNativeResource(video);
-      const empty =
-        event?.type === 'emptied' ||
-        event?.type === 'loadstart' ||
-        video.readyState === 0;
+      const loadBoundary =
+        event?.type === 'emptied' || event?.type === 'loadstart';
+      const empty = loadBoundary || video.readyState === 0;
       if (empty || !sameNativeResource(retainedOutput.resource, resource)) {
         if (event?.type === 'emptied' || !held.reloading) {
           held.startupRequest = undefined;
           held.startupReplaced = undefined;
           held.restartPosition = undefined;
         }
-        if (event?.isTrusted && video.readyState === 0)
+        if (
+          loadBoundary &&
+          event.isTrusted &&
+          video.readyState === 0 &&
+          held.startupRequest == null
+        )
           held.startupRequest = video.currentTime;
         held.reloading = true;
         retainedOutput.resource = resource;
@@ -591,6 +611,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       const newerSeek = held.startupReplaced || replacedStartup;
       const automaticRestart =
         !paused &&
+        !video.paused &&
         held.restartPosition != null &&
         atSeekTarget(position, held.restartPosition);
       if (id && id !== target) held.position = undefined;

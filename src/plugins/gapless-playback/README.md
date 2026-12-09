@@ -43,8 +43,10 @@ across same-element resource reloads until the player resumes. An unavailable
 seek falls back to native playback.
 An explicit seek during pause saves the requested position across a same-track
 reload. Playback that starts while the route is muted cannot consume that
-position. The requested startup position is sampled before metadata callbacks
-and compared within the new resource's bounds. Once a native seek replaces the
+position. The requested startup position is sampled at the beginning of the
+load and compared within the new resource's bounds. Temporal URL fragments
+use Chromium's last valid time range. A seek to the beginning counts as an
+automatic restart only once the media element is playing. Once a native seek replaces the
 startup request, later requests take precedence even at the original startup
 position. A seek observed during
 a temporary track ID gap is retained until the same track is confirmed. On

@@ -20,7 +20,11 @@ export async function checkDelayedNativeStartup(
     | 'return to startup position'
     | 'seek before startup position is observed'
     | 'clamped startup position'
-    | 'fragment startup',
+    | 'manual zero after clamp'
+    | 'seek before metadata and play'
+    | 'fragment startup'
+    | 'decimal fragment startup'
+    | 'repeated fragment startup',
 ) {
   const { createGaplessPlayback } = await import(modules.controller);
   const { concat, frame, mediaHeader } = await import(modules['gapless-ump']);
@@ -43,13 +47,26 @@ export async function checkDelayedNativeStartup(
     variation === 'seek without track id' ||
     variation === 'return to startup position' ||
     variation === 'seek before startup position is observed' ||
-    variation === 'clamped startup position';
+    variation === 'clamped startup position' ||
+    variation === 'manual zero after clamp';
+  const seekDuringLoad = variation === 'seek before metadata and play';
+  const fragment =
+    variation === 'fragment startup'
+      ? '#t=15'
+      : variation === 'decimal fragment startup'
+        ? '#t=15.'
+        : variation === 'repeated fragment startup'
+          ? '#t=15&t=25'
+          : undefined;
+  const fragmentPosition = variation === 'repeated fragment startup' ? 25 : 15;
   const heldReload =
     seekBeforePlaying ||
+    seekDuringLoad ||
     variation === 'held reload' ||
     variation === 'newer held seek' ||
-    variation === 'fragment startup';
-  const nativeDuration = seekBeforePlaying ? 173 : heldReload ? 123 : 12;
+    fragment != null;
+  const nativeDuration =
+    seekBeforePlaying || seekDuringLoad ? 173 : heldReload ? 123 : 12;
   Object.assign(player, {
     getVideoData: () => ({ video_id: model.hasTrackId ? model.id : undefined }),
     getPlayerState: () => model.state,
@@ -240,6 +257,7 @@ export async function checkDelayedNativeStartup(
     const nativeBeforePause = video.currentTime;
     let selected: number | undefined;
     let playingAfterReload = 0;
+    const eventsBeforeMetadata: string[] = [];
     if (heldReload) {
       const nativeSeek = Object.getOwnPropertyDescriptor(
         HTMLMediaElement.prototype,
@@ -254,7 +272,7 @@ export async function checkDelayedNativeStartup(
       const seekCompleted = nextEvent('seeked');
       nativeSeek.call(video, selected);
       await seekCompleted;
-      if (variation === 'fragment startup') video.src = urls[1] + '#t=15';
+      if (fragment) video.src = urls[1] + fragment;
       else video.load();
       video.addEventListener('playing', () => playingAfterReload++);
       const startupEvent =
@@ -265,12 +283,15 @@ export async function checkDelayedNativeStartup(
       // The same source's native startup seek must not replace the user anchor.
       if (
         startupEvent === 'seeked' &&
-        variation !== 'fragment startup' &&
+        !fragment &&
         variation !== 'seek before startup position is observed'
       )
         nativeSeek.call(
           video,
-          variation === 'clamped startup position' ? 200 : selected - 0.35,
+          variation === 'clamped startup position' ||
+            variation === 'manual zero after clamp'
+            ? 200
+            : selected - 0.35,
         );
       if (seekBeforePlaying) {
         if (
@@ -314,8 +335,20 @@ export async function checkDelayedNativeStartup(
             { capture: true, once: true },
           );
           await startupComplete;
-        } else if (variation === 'clamped startup position') {
+        } else if (
+          variation === 'clamped startup position' ||
+          variation === 'manual zero after clamp'
+        ) {
           await startupComplete;
+          if (variation === 'manual zero after clamp') {
+            if (!video.paused || video.currentTime !== nativeDuration)
+              throw Error('The media did not settle paused at the end');
+            model.state = 1;
+            selected = 0;
+            const newestSeekComplete = nextEvent('seeked');
+            nativeSeek.call(video, selected);
+            await newestSeekComplete;
+          }
         } else {
           await startupComplete;
           const newestSeekComplete = nextEvent('seeked');
@@ -325,13 +358,40 @@ export async function checkDelayedNativeStartup(
           await newestSeekComplete;
           model.hasTrackId = true;
         }
+      } else if (seekDuringLoad) {
+        video.addEventListener(
+          'loadstart',
+          () => {
+            selected = 168;
+            nativeSeek.call(video, selected);
+            void video.play().catch(() => {});
+          },
+          { once: true },
+        );
+        for (const type of ['play', 'waiting']) {
+          video.addEventListener(
+            type,
+            (event) => {
+              if (
+                event.isTrusted &&
+                video.readyState === 0 &&
+                video.currentTime === 168
+              )
+                eventsBeforeMetadata.push(type);
+            },
+            { once: true },
+          );
+        }
+        await until(
+          () => !video.seeking && video.currentTime >= 168.18,
+          'The native seek did not advance during held reload',
+        );
       } else {
         await video.play();
         await until(
           () =>
             !video.seeking &&
-            video.currentTime >=
-              (variation === 'fragment startup' ? 15.18 : 115.18),
+            video.currentTime >= (fragment ? fragmentPosition + 0.18 : 115.18),
           'Reload did not advance while paused',
         );
       }
@@ -414,7 +474,7 @@ export async function checkDelayedNativeStartup(
       const probe = pcm.slice(start * block, end * block);
       const result =
         matchWaveform(samples, probe, near, context.sampleRate) ??
-        (seekBeforePlaying && near === selected
+        (heldReload && near === selected
           ? matchWaveform(
               samples,
               probe,
@@ -422,7 +482,9 @@ export async function checkDelayedNativeStartup(
                 ? 168
                 : variation === 'clamped startup position'
                   ? 0
-                  : 115,
+                  : fragment
+                    ? fragmentPosition
+                    : 115,
               context.sampleRate,
             )
           : undefined);
@@ -450,6 +512,7 @@ export async function checkDelayedNativeStartup(
       beforeResume,
       playsBeforeResume,
       pausedBeforeResume,
+      eventsBeforeMetadata,
       firstAudibleBlock: audibleAgain,
       resumeBlock,
     };
