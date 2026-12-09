@@ -16,7 +16,9 @@ export function inspectWaveform(
   probe: Float32Array,
   near: number,
   sampleRate: number,
-): { match?: { at: number; quality: number }; mismatch?: true } | undefined {
+):
+  | { match?: { at: number; quality: number }; mismatch?: true; silent?: true }
+  | undefined {
   if (!probe.length) return;
   let mean = 0,
     power = 0;
@@ -24,7 +26,7 @@ export function inspectWaveform(
   mean /= probe.length;
   const centered = Float32Array.from(probe, (value) => value - mean);
   for (const value of centered) power += value * value;
-  if (power < 0.00002) return;
+  if (power < 0.00002) return { silent: true };
   const begin = Math.max(0, Math.floor((near - 0.9) * sampleRate));
   const end = Math.min(
     reference.length - probe.length,

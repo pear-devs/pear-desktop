@@ -22,8 +22,10 @@ is 1.8 seconds at typical sample rates and grows with the analysis block interva
 at lower rates. Both gain gates are scheduled on the same audio clock. If native
 playback buffers, the controller discards earlier alignment evidence and waits
 for queued audio blocks to drain before comparing again. A pending switch is
-cancelled so the available prefix stays audible. The previous track's delayed
-tail drains before changing the next track's native delay. Post-seek analysis
+cancelled so the available prefix stays audible before the gate opens. Once the
+native gate opens, playback stays with the native player during a later stall
+and keeps the aligned delay. The previous track's delayed tail drains before
+changing the next track's native delay. Post-seek analysis
 waits for queued input to drain from the time the owned seek completes.
 While a seek is pending, the media position must match the requested target.
 The active bridge observes writes to its own media element so a newer seek
@@ -37,10 +39,11 @@ authoritative. The controller checks it on media events or the next polling
 tick, even when `video.paused` has not yet changed. Missing/unknown state still
 cancels a paused media element.
 Temporary sources, analysis nodes and network observers are
-released after handoff. Fresh contradictory audio invalidates a scheduled switch
-while both gates can still be changed. Position ownership passes to the native
-player at the scheduled audio-clock time. Success is recorded after the switch
-settles. The native delay-to-analysis input edge is removed independently before
+released after handoff. Fresh contradictory audio, including silence on the
+native side when an advancing prefix block is audible, invalidates a scheduled
+switch. Position ownership passes to the native player at the scheduled
+audio-clock time. Contradictions after that time prevent success from being
+recorded. The native delay-to-analysis input edge is removed independently before
 releasing output, on both completion and cancellation. If the prefix runs out
 before alignment, the controller remembers how much played and waits for the
 incoming media and its seekable range. Media resource changes retire outstanding
@@ -49,9 +52,11 @@ span of the next-song prefix before it issues an automatic seek. A recovery seek
 starts just before the heard position so that fresh native audio can confirm the
 destination while the output stays muted. A failed or cancelled transition
 can restore an owned seek on the same resource while the native gate remains
-closed. Recent aligned audio can preserve the prefix position when the user
-interrupts the bridge. A discontinuous native position change takes precedence
-even before its seek event arrives. The controller
+closed. Recent aligned audio can preserve the prefix position on pause. If a
+tentative seek still lacks fresh alignment, the prefix stops immediately and
+the heard position is verified on resume. A discontinuous native position
+change takes precedence even before its seek event arrives. Wall time spent
+stopped supplies no allowance for native playback progress. The controller
 returns to ordinary playback if the playable source cannot be verified or the
 position cannot be recovered within the bounded wait. The fallback may contain a
 pause after the prefix ends, including its verification preroll.

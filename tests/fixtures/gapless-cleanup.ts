@@ -180,11 +180,18 @@ export async function checkAnalysisCleanup(
       if (outcome === 'pause') {
         model.paused = true;
         video.dispatchEvent(new Event('pause'));
+        await until(
+          () => controller.status().event === 'pause-recovery',
+          'Unverified pause did not retain a recovery position',
+        );
       } else {
         video.playbackRate = 1.25;
         video.dispatchEvent(new Event('ratechange'));
+        await until(
+          () => !controller.status().active,
+          'Attempt did not cancel',
+        );
       }
-      await until(() => !controller.status().active, 'Attempt did not cancel');
     }
     await wait(150);
     let inputRemained = false;

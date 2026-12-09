@@ -441,7 +441,7 @@ for (const [outcome, preparationDelay] of [
       expect(result.delayAfter).toBeCloseTo(result.delayBefore, 5);
     } else {
       expect(result.successes).toBe(0);
-      expect(result.fallbacks).toBe(1);
+      expect(result.fallbacks).toBe(outcome === 'pause' ? 0 : 1);
       expect(result.delayAfter).toBe(0);
     }
     if (outcome !== 'pause') expect(result.energy).toBeGreaterThan(1e-5);
