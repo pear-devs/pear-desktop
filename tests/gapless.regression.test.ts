@@ -1465,13 +1465,11 @@ test('player PAUSED prevents a recovery seek before video.paused changes', async
     harness.model.ready = 4;
   });
   await expect
-    .poll(() => page.evaluate('harness.controller.status().active'))
-    .toBe(false);
+    .poll(() => page.evaluate('harness.controller.status().event'))
+    .toBe('pause-recovery');
   expect(await page.evaluate('harness.video.paused')).toBe(false);
   expect(await page.evaluate('harness.model.seeks')).toEqual([]);
-  expect(await page.evaluate('harness.controller.status().reason')).toBe(
-    'paused',
-  );
+  expect(await page.evaluate('harness.snapshot().gate')).toBe(0);
 });
 test('an actual pause is honored even while the internal alignment seek is pending', async () => {
   await prepareAlignmentSeek();

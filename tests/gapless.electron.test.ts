@@ -409,6 +409,41 @@ for (const explicitPause of [false, true]) {
   });
 }
 
+test('player pause mutes the prefix and native PCM before the media element pauses', async () => {
+  const fixture = 'http://127.0.0.1/gapless-audio-fixture';
+  await page.route(fixture, (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      body: '<title>Gapless logical pause PCM fixture</title>',
+    }),
+  );
+  await page.goto(fixture);
+  const result = await page.evaluate(async (modules) => {
+    const { checkDelayedNativeStartup } = await import(
+      modules['gapless-startup']
+    );
+    return (
+      await checkDelayedNativeStartup(
+        modules,
+        false,
+        undefined,
+        'player pause before native pause',
+      )
+    ).pauseBeforeNativePause as {
+      prefixWasActive: boolean;
+      nativeWasPlaying: boolean;
+      mutedBlocks: number;
+      audibleSamples: number;
+      resumed: boolean;
+    };
+  }, modules);
+  expect(result.prefixWasActive).toBe(true);
+  expect(result.nativeWasPlaying).toBe(true);
+  expect(result.mutedBlocks).toBeGreaterThan(20);
+  expect(result.audibleSamples).toBe(0);
+  expect(result.resumed).toBe(true);
+});
+
 for (const { pauseMs, variation } of [
   { pauseMs: 100, variation: undefined },
   { pauseMs: 600, variation: undefined },
@@ -417,6 +452,8 @@ for (const { pauseMs, variation } of [
   { pauseMs: 100, variation: 'batched rates' },
   { pauseMs: 150, variation: 'batched pauses' },
   { pauseMs: 600, variation: 'late pause' },
+  { pauseMs: 100, variation: 'zero-delay player pause' },
+  { pauseMs: 100, variation: 'zero-delay player pause without native pause' },
   { pauseMs: 80, variation: 'rapid resume' },
 ] as const) {
   test(`committed native output resumes from the last audible PCM (${variation ?? `${pauseMs}ms pause`})`, async () => {
@@ -456,6 +493,9 @@ for (const { variation, selected } of [
   { variation: 'held reload', selected: 115 },
   { variation: 'held reload with delayed seeked', selected: 115 },
   { variation: 'held reload superseded during seek', selected: 118.25 },
+  { variation: 'held reload superseded without track id', selected: 118.25 },
+  { variation: 'held reload restarted during seek', selected: 115 },
+  { variation: 'held reload replaced by another track', selected: 0 },
   { variation: 'newer held seek', selected: 118.25 },
   { variation: 'seek before playing', selected: 168 },
   { variation: 'seek before playing without startup seek', selected: 168 },
@@ -470,7 +510,7 @@ for (const { variation, selected } of [
   { variation: 'decimal fragment startup', selected: 115 },
   { variation: 'repeated fragment startup', selected: 115 },
 ] as const) {
-  test(`same-track reload resumes audible PCM at the user's ${selected}s seek (${variation})`, async () => {
+  test(`reload resumes audible PCM at ${selected}s (${variation})`, async () => {
     const fixture = 'http://127.0.0.1/gapless-audio-fixture';
     await page.route(fixture, (route) =>
       route.fulfill({
@@ -510,6 +550,8 @@ for (const { variation, selected } of [
       expect(result.playsBeforeResume).toBe(0);
       expect(result.pausedBeforeResume).toBe(true);
       expect(result.beforeResume).toBeCloseTo(173, 6);
+    } else if (variation === 'held reload replaced by another track') {
+      expect(result.beforeResume).toBeGreaterThan(115.15);
     } else if (selected === 168 || selected === 114.65 || selected === 0) {
       expect(result.playsBeforeResume).toBe(0);
       expect(result.pausedBeforeResume).toBe(true);
@@ -519,7 +561,7 @@ for (const { variation, selected } of [
         variation === 'repeated fragment startup' ? 25 : 15;
       expect(result.beforeResume).toBeGreaterThan(fragmentPosition);
       expect(result.beforeResume).toBeLessThan(fragmentPosition + 1);
-    } else if (variation === 'held reload superseded during seek') {
+    } else if (variation.startsWith('held reload superseded')) {
       expect(result.beforeResume).toBeGreaterThan(115.15);
       expect(result.beforeResume).toBeLessThan(selected);
     } else expect(result.beforeResume - selected).toBeGreaterThan(0.15);
@@ -527,15 +569,15 @@ for (const { variation, selected } of [
     expect(result.firstAudibleBlock).toBeGreaterThanOrEqual(result.resumeBlock);
     if (
       variation === 'held reload with delayed seeked' ||
-      variation === 'held reload superseded during seek'
+      variation.startsWith('held reload superseded')
     ) {
       expect(result.completionBlock).toBeGreaterThan(result.resumeBlock);
       expect(result.firstAudibleBlock).toBeGreaterThanOrEqual(
         result.completionBlock!,
       );
       expect(result.positionWhileNotificationDelayed).toBeCloseTo(selected, 6);
-      expect(result.playbackRateAfterResume).toBe(1);
     }
+    expect(result.playbackRateAfterResume).toBe(1);
     expect(Math.abs(result.firstResumed - selected)).toBeLessThan(0.015);
   });
 }

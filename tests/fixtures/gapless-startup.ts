@@ -14,6 +14,12 @@ export async function checkDelayedNativeStartup(
     | 'held reload'
     | 'held reload with delayed seeked'
     | 'held reload superseded during seek'
+    | 'held reload superseded without track id'
+    | 'held reload restarted during seek'
+    | 'held reload replaced by another track'
+    | 'player pause before native pause'
+    | 'zero-delay player pause'
+    | 'zero-delay player pause without native pause'
     | 'newer held seek'
     | 'seek before playing'
     | 'seek before playing without startup seek'
@@ -41,7 +47,7 @@ export async function checkDelayedNativeStartup(
   const queue = document.createElement('div');
   queue.id = 'queue';
   document.body.append(queue);
-  const model = { id: 'A', state: 1, loading: false, hasTrackId: true };
+  const model = { id: 'A', state: 1, hasTrackId: true };
   const seekBeforePlaying =
     variation === 'seek before playing' ||
     variation === 'seek before playing without startup seek' ||
@@ -52,6 +58,14 @@ export async function checkDelayedNativeStartup(
     variation === 'clamped startup position' ||
     variation === 'manual zero after clamp';
   const seekDuringLoad = variation === 'seek before metadata and play';
+  const supersededWithoutId =
+    variation === 'held reload superseded without track id';
+  const supersededCorrection =
+    variation === 'held reload superseded during seek' || supersededWithoutId;
+  const replacedCorrection =
+    variation === 'held reload replaced by another track';
+  const restartedCorrection =
+    variation === 'held reload restarted during seek' || replacedCorrection;
   const fragment =
     variation === 'fragment startup'
       ? '#t=15'
@@ -66,7 +80,8 @@ export async function checkDelayedNativeStartup(
     seekDuringLoad ||
     variation === 'held reload' ||
     variation === 'held reload with delayed seeked' ||
-    variation === 'held reload superseded during seek' ||
+    supersededCorrection ||
+    restartedCorrection ||
     variation === 'newer held seek' ||
     fragment != null;
   const nativeDuration =
@@ -184,10 +199,7 @@ export async function checkDelayedNativeStartup(
     analyser.getFloatTimeDomainData(data);
     return data.reduce((sum, value) => sum + value * value, 0) / data.length;
   };
-  async function measurePause(ms: number) {
-    // Exercise a known nonzero delay on the real, already committed route.
-    delay!.delayTime.value = 0.32;
-    await wait(450);
+  async function recordOutput() {
     // Capture in the audio render thread, including while the page thread is busy.
     const recorder = URL.createObjectURL(
       new Blob(
@@ -226,6 +238,32 @@ export async function checkDelayedNativeStartup(
     }
     const capture = new AudioWorkletNode(context, 'pause-test-recorder');
     analyser.connect(capture).connect(context.destination);
+    const mark = () =>
+      new Promise<number>((resolve) => {
+        capture.port.onmessage = ({ data }) => resolve(data);
+        capture.port.postMessage('mark');
+      });
+    const read = async () => {
+      const pcm = await new Promise<Float32Array>((resolve) => {
+        capture.port.onmessage = ({ data }) => resolve(data);
+        capture.port.postMessage(null);
+      });
+      analyser.disconnect(capture);
+      capture.disconnect();
+      capture.port.close();
+      return pcm;
+    };
+    return { mark, read };
+  }
+  async function measurePause(ms: number) {
+    const onlyPlayerPause =
+      variation === 'zero-delay player pause without native pause';
+    const lateNativePause =
+      variation === 'zero-delay player pause' || onlyPlayerPause;
+    const nativeDelay = lateNativePause ? 0 : 0.32;
+    delay!.delayTime.value = nativeDelay;
+    await wait(450);
+    const { mark, read } = await recordOutput();
     await wait(160);
     const blockMainThread = (duration: number) => {
       const end = performance.now() + duration;
@@ -425,7 +463,15 @@ export async function checkDelayedNativeStartup(
     }
     if (!heldReload) {
       model.state = 2;
-      video.pause();
+      if (lateNativePause) {
+        await until(() => energy() < 1e-8, 'No output mute for player pause');
+        const positionAtMute = video.currentTime;
+        await until(
+          () => video.currentTime >= positionAtMute + 0.16,
+          'Native media did not advance while the output was muted',
+        );
+      }
+      if (!onlyPlayerPause) video.pause();
     }
     if (variation === 'late pause') blockMainThread(360);
     await wait(ms);
@@ -435,11 +481,6 @@ export async function checkDelayedNativeStartup(
         'No rapid resume during seeked dispatch',
       );
     const silence = energy();
-    const mark = () =>
-      new Promise<number>((resolve) => {
-        capture.port.onmessage = ({ data }) => resolve(data);
-        capture.port.postMessage('mark');
-      });
     // Mark the captured PCM stream before asking the renderer to resume.
     const resumeBlock = heldReload ? await mark() : undefined;
     const beforeResume = video.currentTime;
@@ -447,16 +488,40 @@ export async function checkDelayedNativeStartup(
     const pausedBeforeResume = video.paused;
     let completionBlock: number | undefined;
     let positionWhileNotificationDelayed: number | undefined;
+    let restarted: Promise<void> | undefined;
+    if (restartedCorrection) {
+      video.addEventListener(
+        'seeking',
+        () => {
+          if (video.playbackRate !== 0) return;
+          if (replacedCorrection) {
+            model.hasTrackId = false;
+            video.addEventListener(
+              'loadedmetadata',
+              () => {
+                selected = 0;
+                model.id = 'C';
+                model.hasTrackId = true;
+              },
+              { capture: true, once: true },
+            );
+          }
+          video.load();
+          restarted = video.play();
+        },
+        { capture: true, once: true },
+      );
+    }
     const delaySeeked =
-      variation === 'held reload with delayed seeked' ||
-      variation === 'held reload superseded during seek';
+      variation === 'held reload with delayed seeked' || supersededCorrection;
     const correctionCompleted = delaySeeked
       ? new Promise<void>((resolve) => {
-          if (variation === 'held reload superseded during seek') {
+          if (supersededCorrection) {
             video.addEventListener(
               'seeking',
               () => {
                 selected = 118.25;
+                if (supersededWithoutId) model.hasTrackId = false;
                 video.currentTime = selected;
               },
               { capture: true, once: true },
@@ -472,6 +537,7 @@ export async function checkDelayedNativeStartup(
               await wait(225);
               positionWhileNotificationDelayed = video.currentTime;
               completionBlock = await mark();
+              if (supersededWithoutId) model.hasTrackId = true;
               video.dispatchEvent(new Event('seeked'));
               resolve();
             })();
@@ -483,15 +549,16 @@ export async function checkDelayedNativeStartup(
     if (variation === 'faster' || variation === 'slower')
       video.playbackRate = 1;
     await (resumed ?? video.play());
+    if (restartedCorrection) {
+      await until(
+        () => restarted != null,
+        'Reload did not interrupt the held seek',
+      );
+      await restarted;
+    }
     await correctionCompleted;
     await wait(480);
-    const pcm = await new Promise<Float32Array>((resolve) => {
-      capture.port.onmessage = ({ data }) => resolve(data);
-      capture.port.postMessage(null);
-    });
-    analyser.disconnect(capture);
-    capture.disconnect();
-    capture.port.close();
+    const pcm = await read();
 
     // Locate the two sides of the muted interval, then match actual PCM back
     // to the WAV. Keep the correlation windows clear of either gate edge.
@@ -520,7 +587,8 @@ export async function checkDelayedNativeStartup(
               probe,
               variation === 'return to startup position'
                 ? 168
-                : variation === 'clamped startup position'
+                : variation === 'clamped startup position' ||
+                    (restartedCorrection && !replacedCorrection)
                   ? 0
                   : fragment
                     ? fragmentPosition
@@ -532,7 +600,7 @@ export async function checkDelayedNativeStartup(
       return result.at;
     };
     const lastHeard =
-      (match(silenceAt - 4, silenceAt - 1, nativeBeforePause - 0.32) +
+      (match(silenceAt - 4, silenceAt - 1, nativeBeforePause - nativeDelay) +
         4 * block) /
       context.sampleRate;
     const firstResumed =
@@ -560,7 +628,46 @@ export async function checkDelayedNativeStartup(
       playbackRateAfterResume: video.playbackRate,
     };
   }
+  async function measurePauseBeforeNativePause() {
+    const { mark, read } = await recordOutput();
+    await until(
+      () => !video.paused && video.currentTime >= 0.08,
+      'Native playback did not start behind the prefix',
+    );
+    const beforePause = controller.status();
+    model.state = 2;
+    await until(
+      () =>
+        controller.status().event === 'pause-recovery' ||
+        controller.status().reason === 'paused',
+      'Player pause was not observed',
+    );
+    const mutedFrom = await mark();
+    const untilAudioTime = context.currentTime + 0.14;
+    await until(
+      () => context.currentTime >= untilAudioTime,
+      'No audio rendered during the logical pause',
+    );
+    const mutedTo = await mark();
+    const nativeWasPlaying = !video.paused;
+    video.pause();
+    const pcm = (await read()).subarray(mutedFrom * 128, mutedTo * 128);
+    model.state = 1;
+    await video.play();
+    await until(
+      () => !controller.status().active && energy() > 1e-5,
+      'Native audio did not resume after the player pause',
+    );
+    return {
+      prefixWasActive: beforePause.event === 'bridge-start',
+      nativeWasPlaying,
+      mutedBlocks: mutedTo - mutedFrom,
+      audibleSamples: pcm.filter((sample) => Math.abs(sample) > 1e-4).length,
+      resumed: !video.paused,
+    };
+  }
   let resumeTimer: ReturnType<typeof setTimeout> | undefined;
+  let loadStartedAt: number | undefined;
   try {
     video.src = urls[0];
     await video.play();
@@ -574,8 +681,17 @@ export async function checkDelayedNativeStartup(
       model.id = 'B';
       model.state = 3;
       video.src = urls[1];
-      model.loading = true;
-      resumeTimer = setTimeout(() => {
+      loadStartedAt = performance.now();
+    });
+    await until(() => loadStartedAt != null, 'No native source replacement');
+    await wait(250);
+    const nativePausedDuringLoading = video.paused;
+    const bridgeActiveDuringLoading = controller.status().active;
+    const bridgeEnergy = energy();
+    // Sample the loading state before allowing the simulated native startup,
+    // even when the renderer runs the observation later than intended.
+    resumeTimer = setTimeout(
+      () => {
         if (model.state !== 2)
           video
             .play()
@@ -583,19 +699,19 @@ export async function checkDelayedNativeStartup(
               model.state = 1;
             })
             .catch(console.error);
-      }, 1200);
-    });
-    await until(() => model.loading, 'No native source replacement');
-    await wait(250);
-    const nativePausedDuringLoading = video.paused;
-    const bridgeActiveDuringLoading = controller.status().active;
-    const bridgeEnergy = energy();
-    if (explicitPause) {
+      },
+      Math.max(0, 1200 - (performance.now() - loadStartedAt!)),
+    );
+    const logicalPause = variation === 'player pause before native pause';
+    const pauseBeforeNativePause = logicalPause
+      ? await measurePauseBeforeNativePause()
+      : undefined;
+    if (!logicalPause && explicitPause) {
       // The element is already paused. A real player pause must be detected
       // from state 2 even when there is no second HTML `pause` event.
       model.state = 2;
       await until(() => !controller.status().active, 'Player pause ignored');
-    } else {
+    } else if (!logicalPause) {
       await until(
         () =>
           !controller.status().active &&
@@ -610,6 +726,7 @@ export async function checkDelayedNativeStartup(
       pauseMs == null ? undefined : await measurePause(pauseMs);
     return {
       pauseContinuity,
+      pauseBeforeNativePause,
       nativePausedDuringLoading,
       bridgeActiveDuringLoading,
       bridgeEnergy,

@@ -483,7 +483,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       }
     }
 
-    function pauseOutput(position: NativePosition): NativePause {
+    function pauseOutput(
+      position: NativePosition,
+      blocked: boolean,
+    ): NativePause {
       const start = position.audioTime - delay.delayTime.value;
       // Only media that entered the delay during this window is still unheard.
       const queued = mediaElapsed(start, position.audioTime);
@@ -492,7 +495,8 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       gate.gain.cancelScheduledValues(now);
       gate.gain.setValueAtTime(0, now);
       delay.delayTime.value = 0;
-      return { heard, settled: queued < 1 / ctx.sampleRate };
+      const settled = queued < 1 / ctx.sampleRate;
+      return { heard, settled, held: blocked && settled };
     }
 
     function armPauseOutput(pause: NativePause, armed: boolean) {
@@ -521,6 +525,13 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       const rate = rateBeforeHeldSeek;
       rateBeforeHeldSeek = undefined;
       if (rate != null && video.playbackRate === 0) writeNativeRate(rate);
+    }
+
+    function resourceChanged(retainedOutput: NonNullable<typeof retained>) {
+      return (
+        video.readyState === 0 ||
+        !sameNativeResource(retainedOutput.resource, readNativeResource(video))
+      );
     }
 
     function restoreHeardPosition(
@@ -560,22 +571,28 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     function releasePositionControl(position?: number, reloading = false) {
       const p = document.querySelector<GaplessPlayer>('#movie_player');
       const id = p?.getVideoData?.()?.video_id;
-      const sameTrack = id === target || (!id && !!retained?.heldPosition);
+      const pause = retained?.pause;
+      const heldSeek = rateBeforeHeldSeek != null ? pause?.seek : undefined;
+      const sameTrack =
+        id === target || (!id && !!(retained?.heldPosition || heldSeek));
+      if (heldSeek && retained && resourceChanged(retained)) reloading = true;
+      const interruptedSeek = sameTrack && reloading ? heldSeek : undefined;
       const requested =
         sameTrack && position != null && Number.isFinite(position)
           ? Math.max(0, position)
           : undefined;
       if (
         p &&
-        retained?.pause?.seek &&
-        rateBeforeHeldSeek != null &&
+        pause &&
+        heldSeek &&
+        !reloading &&
         requested != null &&
         video.seeking &&
         !playerPaused(p, video)
       ) {
         // A new user seek is already underway. Wait for it, without issuing
         // another seek or exposing the previous stream during the change.
-        retained.pause.seek = {
+        pause.seek = {
           target: video.currentTime,
           at: performance.now(),
           sawSeeking: false,
@@ -585,11 +602,12 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       if (
         !retained ||
         !p ||
-        (!retained.heldPosition &&
-          requested == null &&
-          video.paused &&
-          video.readyState > 0) ||
-        !playerPaused(p, video)
+        (!interruptedSeek &&
+          ((!retained.heldPosition &&
+            requested == null &&
+            video.paused &&
+            video.readyState > 0) ||
+            !playerPaused(p, video)))
       ) {
         result.release();
         return;
@@ -604,7 +622,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         if (reloading) retained.heldPosition.reloading = true;
         return;
       }
-      retained.heldPosition = { position: requested, reloading };
+      retained.heldPosition = {
+        position: requested ?? interruptedSeek?.target,
+        reloading,
+      };
       retained.pause = undefined;
       retained.pendingPause = undefined;
       const now = ctx.currentTime;
@@ -740,11 +761,9 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         return;
       }
       const id = p.getVideoData?.()?.video_id;
-      const resourceChanged =
-        video.readyState === 0 ||
-        !sameNativeResource(retained.resource, readNativeResource(video));
-      if (resourceChanged || (id && target && id !== target)) {
-        releasePositionControl(undefined, resourceChanged);
+      const reloading = resourceChanged(retained);
+      if (reloading || (id && target && id !== target)) {
+        releasePositionControl(undefined, reloading);
         return;
       }
       if (video.seeking && !retained.pause?.seek) {
@@ -841,11 +860,12 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           if (!paused && !pendingPause) return;
         } else retained.cursor = position;
       }
+      const blocked = paused && !video.paused;
       const pause = (retained.pause ??= pauseOutput(
         pendingPause ?? sampleNativePosition(video, ctx),
+        blocked,
       ));
       retained.pendingPause = undefined;
-      const blocked = paused && !video.paused;
       if (blocked && pause.armed) {
         if (!video.seeking && video.readyState >= 3)
           pause.heard = Math.max(pause.heard, video.currentTime);
@@ -885,14 +905,15 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         if (!paused) result.release();
         return;
       }
-      if (pause.held) {
+      const wasHeld = pause.held;
+      if (wasHeld) {
         if (blocked) return;
         pause.held = false;
         pause.settled = atSeekTarget(video.currentTime, pause.heard);
         if (pause.settled && paused) armPauseOutput(pause, true);
       }
       if (!pause.settled && (video.paused || !paused)) {
-        if (restoreHeardPosition(pause)) return;
+        if (restoreHeardPosition(pause, wasHeld && !video.paused)) return;
         if (!paused) result.release();
       } else if (!paused && !video.paused) result.release();
     }
@@ -905,8 +926,17 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           if (p) updateRetained(p, event);
           return;
         }
-        if (event.type === 'emptied') {
+        if (
+          event.type === 'emptied' ||
+          (rateBeforeHeldSeek != null &&
+            (event.type === 'loadstart' || resourceChanged(retained)))
+        ) {
+          const wasPinned = rateBeforeHeldSeek != null;
           releasePositionControl(undefined, true);
+          if (wasPinned && retained?.heldPosition) {
+            const p = document.querySelector<GaplessPlayer>('#movie_player');
+            if (p) updateRetained(p, event);
+          }
           return;
         }
         const pause = retained.pause;
@@ -1621,7 +1651,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       )
         return false;
       if (shouldStopForPause()) {
-        stop('paused');
+        pauseTransition();
         return false;
       }
       const mediaTarget = Math.max(0, target);
@@ -2091,7 +2121,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       }
       if (!observeNativePosition()) return;
       if (shouldStopForPause()) {
-        stop('paused');
+        pauseTransition();
         return;
       }
       if (nativeOutputStarted) {
@@ -2259,7 +2289,8 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       if (
         !nativeOutputStarted &&
         positionStillOwned(position) &&
-        (recovery?.resumedAt != null ||
+        ((!video.paused && !video.ended) ||
+          recovery?.resumedAt != null ||
           (!recovery &&
             nativeSeek &&
             nativeConfirmed &&
