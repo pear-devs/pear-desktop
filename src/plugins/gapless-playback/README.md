@@ -34,10 +34,13 @@ determine how much audio is still queued, including when a pause event arrives
 after some of the delay has already played. The output is ready for native PCM
 as soon as the corrective seek is underway, even if the completion callback
 arrives later. A new pause while that seek is pending closes the gate again.
+A poll that sees a pause before the queued media events arrive mutes first and
+briefly waits for those events when the missed interval contains an unexplained
+stall. The queued sound is measured at the time the output was muted.
 A manual seek or an observed position discontinuity ends position correction.
-If the player's pause has not reached the media element yet, output stays
-muted until the media pauses or the player resumes. An unavailable seek
-falls back to native playback.
+If the player's pause has not reached the media element yet, output stays muted
+across same-element resource reloads until the player resumes. An unavailable
+seek falls back to native playback.
 The previous track's delayed tail drains before changing the next track's
 native delay. Post-seek analysis
 waits for queued input to drain from the time the owned seek completes.

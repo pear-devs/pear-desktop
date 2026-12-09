@@ -657,7 +657,12 @@ for (const state of [
   });
 }
 
-for (const userSeek of ['none', 'late notification', 'while held'] as const) {
+for (const userSeek of [
+  'none',
+  'late notification',
+  'while held',
+  'reload while held',
+] as const) {
   test(`a logical re-pause preserves the resumed position (${userSeek})`, async () => {
     await prepareSwitch();
     const result = await page.evaluate((userSeek) => {
@@ -675,9 +680,19 @@ for (const userSeek of ['none', 'late notification', 'while held'] as const) {
       harness.video.dispatchEvent(new Event('pause'));
       const paused = harness.snapshot();
       harness.finishSeek();
-      if (userSeek === 'while held') {
+      if (userSeek === 'while held' || userSeek === 'reload while held') {
         harness.video.currentTime = 160;
         harness.finishSeek();
+      }
+      if (userSeek === 'reload while held') {
+        harness.model.paused = true;
+        harness.model.ready = 0;
+        harness.video.dispatchEvent(new Event('emptied'));
+        harness.model.ready = 1;
+        harness.video.dispatchEvent(new Event('seeked'));
+        harness.model.ready = 4;
+        harness.model.paused = false;
+        harness.video.dispatchEvent(new Event('playing'));
       }
       const completed = harness.snapshot();
       if (userSeek === 'late notification') harness.model.mediaTime = 160;
@@ -802,6 +817,29 @@ test('a late stop event preceding an observed resumption cannot start pause reco
   });
   expect(result.stale.mediaTime).toBe(result.position);
   expect(result.paused.mediaTime).toBeCloseTo(result.position - 0.085, 2);
+});
+
+test('pause polling before queued media events preserves the last audible position', async () => {
+  await prepareSwitch();
+  const position = await page.evaluate(() => {
+    harness.model.clock += 0.3;
+    harness.nodes.find((node) => node.kind === 'buffer')!.finish();
+    harness.model.clock += 0.7;
+    harness.model.mediaTime += 0.2;
+    harness.model.playerState = 2;
+    harness.model.paused = true;
+    return harness.model.mediaTime;
+  });
+  await expect.poll(() => page.evaluate('harness.snapshot().gate')).toBe(0);
+  const result = await page.evaluate(() => {
+    const parked = harness.snapshot();
+    harness.timedEvent('pause', 700);
+    harness.timedEvent('playing', 200);
+    harness.timedEvent('pause', 0);
+    return { parked, corrected: harness.snapshot() };
+  });
+  expect(result.parked.mediaTime).toBe(position);
+  expect(result.corrected.mediaTime).toBeCloseTo(position - 0.2, 2);
 });
 
 for (const completion of ['seeked', 'timeout'])
