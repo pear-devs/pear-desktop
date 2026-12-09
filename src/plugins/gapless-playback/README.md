@@ -24,8 +24,12 @@ playback buffers, the controller discards earlier alignment evidence and waits
 for queued audio blocks to drain before comparing again. A pending switch is
 cancelled so the available prefix stays audible before the gate opens. Once the
 native gate opens, playback stays with the native player during a later stall
-and keeps the aligned delay. The previous track's delayed tail drains before
-changing the next track's native delay. Post-seek analysis
+and keeps the aligned delay for that media resource. A seek or resource reload
+releases the delay, including a same-track restart that emits only `emptied`.
+An explicit pause mutes queued delayed audio immediately. Playback resumes on
+the native timeline, discarding any delayed samples queued before the pause.
+The previous track's delayed tail drains before changing the next track's
+native delay. Post-seek analysis
 waits for queued input to drain from the time the owned seek completes.
 While a seek is pending, the media position must match the requested target.
 The active bridge observes writes to its own media element so a newer seek
@@ -54,7 +58,9 @@ destination while the output stays muted. A failed or cancelled transition
 can restore an owned seek on the same resource while the native gate remains
 closed. Recent aligned audio can preserve the prefix position on pause. If a
 tentative seek still lacks fresh alignment, the prefix stops immediately and
-the heard position is verified on resume. A discontinuous native position
+the heard position is verified on resume. Pausing during that verification
+retains the same heard position for the next resume unless a user seek
+supersedes it. A discontinuous native position
 change takes precedence even before its seek event arrives. Wall time spent
 stopped supplies no allowance for native playback progress. The controller
 returns to ordinary playback if the playable source cannot be verified or the

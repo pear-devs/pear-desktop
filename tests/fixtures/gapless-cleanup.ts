@@ -3,7 +3,7 @@
 // MediaElementAudioSourceNode playback separately.
 export async function checkAnalysisCleanup(
   modules: Record<string, string>,
-  outcome: 'pause' | 'rate' | 'complete',
+  outcome: 'pause' | 'rate' | 'complete' | 'pause-after-handoff',
   preparationDelay = 0,
 ) {
   const { createGaplessPlayback } = await import(modules.controller);
@@ -161,7 +161,9 @@ export async function checkAnalysisCleanup(
     const input = splitters[1];
     const connectedBefore = tracedInputs.has(input);
     let delayBefore: number;
-    if (outcome === 'complete') {
+    const completed =
+      outcome === 'complete' || outcome === 'pause-after-handoff';
+    if (completed) {
       await until(
         () =>
           controller.status().event === 'handoff-scheduled' ||
@@ -193,7 +195,22 @@ export async function checkAnalysisCleanup(
         );
       }
     }
-    await wait(150);
+    const samples = new Float32Array(analyser.fftSize);
+    const energy = () => {
+      analyser.getFloatTimeDomainData(samples);
+      return (
+        samples.reduce((sum, value) => sum + value * value, 0) / samples.length
+      );
+    };
+    const energyBeforePause = energy();
+    if (outcome === 'pause-after-handoff') {
+      model.paused = true;
+      video.dispatchEvent(new Event('pause'));
+      native.stop();
+      nativeStarted = false;
+      // Allow the analyser history to drain, but measure within the old delay.
+      await wait(65);
+    } else await wait(150);
     let inputRemained = false;
     try {
       delay!.disconnect(input);
@@ -205,14 +222,11 @@ export async function checkAnalysisCleanup(
       )
         throw error;
     }
-    const output = new Float32Array(analyser.fftSize);
-    analyser.getFloatTimeDomainData(output);
-    const energy =
-      output.reduce((sum, value) => sum + value * value, 0) / output.length;
     return {
       connectedBefore,
       inputRemained,
-      energy,
+      energy: energy(),
+      energyBeforePause,
       contextState: context.state,
       delayBefore,
       delayAfter: delay!.delayTime.value,
