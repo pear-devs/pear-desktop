@@ -201,6 +201,7 @@ export async function checkDelayedNativeStartup(
   );
   const analyser = context.createAnalyser();
   source.connect(analyser).connect(context.destination);
+  const analyserWindow = analyser.fftSize / context.sampleRate;
   const urls = [
     URL.createObjectURL(new Blob([wav(2)], { type: 'audio/wav' })),
     URL.createObjectURL(new Blob([nextBytes], { type: 'audio/wav' })),
@@ -872,10 +873,19 @@ export async function checkDelayedNativeStartup(
       loadStartedAt = performance.now();
     });
     await until(() => loadStartedAt != null, 'No native source replacement');
-    await wait(250);
+    // Discard the preceding track's samples from the analyser window.
+    const freshBridgeAudioAt = context.currentTime + analyserWindow;
+    let bridgeEnergy = 0;
+    await until(
+      () =>
+        video.paused &&
+        controller.status().active &&
+        context.currentTime >= freshBridgeAudioAt &&
+        (bridgeEnergy = energy()) > 1e-5,
+      'No audible prefix during native loading',
+    );
     const nativePausedDuringLoading = video.paused;
     const bridgeActiveDuringLoading = controller.status().active;
-    const bridgeEnergy = energy();
     // Sample the loading state before allowing the simulated native startup,
     // even when the renderer runs the observation later than intended.
     resumeTimer = setTimeout(
@@ -898,6 +908,7 @@ export async function checkDelayedNativeStartup(
     const pauseBeforeNativePause = logicalPause
       ? await measurePauseBeforeNativePause()
       : undefined;
+    let nativeEnergyAfter: number | undefined;
     if (!logicalPause && explicitPause) {
       // The element is already paused. A real player pause must be detected
       // from state 2 even when there is no second HTML `pause` event.
@@ -912,7 +923,17 @@ export async function checkDelayedNativeStartup(
               controller.status().reason === 'native handoff interrupted')),
         'Native output did not take over',
       );
-      await wait(100);
+      // Make sure the analyser is measuring native output after the handoff.
+      const freshNativeAudioAt = context.currentTime + analyserWindow;
+      await until(
+        () =>
+          !video.paused &&
+          !video.seeking &&
+          video.readyState >= 3 &&
+          context.currentTime >= freshNativeAudioAt &&
+          (nativeEnergyAfter = energy()) > 1e-5,
+        'No audible native output after handoff',
+      );
     }
     const pauseContinuity =
       pauseMs == null ? undefined : await measurePause(pauseMs);
@@ -922,7 +943,7 @@ export async function checkDelayedNativeStartup(
       nativePausedDuringLoading,
       bridgeActiveDuringLoading,
       bridgeEnergy,
-      nativeEnergyAfter: energy(),
+      nativeEnergyAfter: nativeEnergyAfter ?? energy(),
       successes: controller.status().successes,
       fallbacks: controller.status().fallbacks,
       pausedAfter: video.paused,

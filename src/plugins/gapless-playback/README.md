@@ -148,9 +148,11 @@ is absent after pause/rate cancellation and completion, and that native output
 has signal after rate cancellation and a completed handoff.
 The synthetic native signal starts at a fixed offset from the bridge; completion
 is also checked after an additional 1.2-second preparation delay.
-The real media-source handoff fixture delays native startup by 1.2 seconds.
-The explicit-pause case changes player intent during that loading period, around
-250 ms, even when the media element emits no additional pause event.
+The real media-source handoff fixture targets a 1.2-second native startup delay.
+It waits for audible bridge output while native playback is still paused before
+allowing startup. The explicit-pause case changes player intent during that
+loading period, even when the media element emits no additional pause event.
+The handoff case waits for audible native output after the transition.
 AudioWorklet measurements check the first audible PCM after held-position seeks,
 including a 225 ms delay in delivering `seeked` and a newer user seek during the
 correction. Separate reload cases cover native seek ordering, temporary track
