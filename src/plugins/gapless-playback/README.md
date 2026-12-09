@@ -16,7 +16,7 @@ prefix and native audio share downstream audio-plugin connections. Global
 `AudioContext` prototypes are not replaced. No capture stream or second playback
 context is created, and the application's context is never closed by cleanup.
 
-Handoff requires 24 recent, unambiguous matches at distinct analysis times, an offset
+Handoff requires 24 recent, unambiguous matches at advancing sample positions, an offset
 below 1.5 ms, and at least five seconds of prefix playback. The evidence window
 is 1.8 seconds at typical sample rates and grows with the analysis block interval
 at lower rates. Both gain gates are scheduled on the same audio clock. If native
@@ -42,12 +42,13 @@ it completes. Cancelling an attempt cancels its gate schedule and restores nativ
 output. The native delay-to-analysis input edge is removed independently before
 releasing output, on both completion and cancellation. If the prefix runs out
 before alignment, the controller remembers how much played and waits for the
-incoming media and its seekable range. An emptied element retires outstanding
-seeks and waveform evidence. The next resource must have a distinct identity,
-or the clock of a reused resource must advance beyond the outgoing song's end.
-The heard position is retained while this happens.
+incoming media and its seekable range. Media resource changes retire outstanding
+seeks and waveform evidence. Several native audio blocks must match the prepared
+next-song prefix before the controller issues an automatic seek. This also covers
+reused media URLs. The heard position is retained while confirmation is pending.
 The controller waits for a recovery seek to complete for up to one second. If
-confirmed next-track playback is available but recovery cannot seek to the heard position, it opens
+native playback is available but the controller cannot verify or seek to the
+heard position, it opens
 the native output within one second of observing playable media. A startup delay
 can still leave a pause after the prefix ends.
 Disabling restores unity native gain and zero delay; the

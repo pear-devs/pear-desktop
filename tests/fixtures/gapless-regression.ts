@@ -213,6 +213,28 @@ export async function regressionHarness(
     await wait(20);
   if (controller.status().event !== 'ready')
     throw new Error('Regression preload not ready');
+  const interval = 2048 / audioSampleRate;
+  const stride = Math.max(1, Math.round(audioSampleRate / 6000));
+  const toFrame = (seconds: number) =>
+    Math.round((seconds * audioSampleRate) / stride) * stride;
+  const block = (seconds: number) => {
+    const at = toFrame(seconds);
+    return samples.slice(at, at + 2048);
+  };
+  function emitBlock(
+    prefix: Float32Array,
+    native: Float32Array,
+    playbackTime: number,
+  ) {
+    const monitor = nodes.find((node) => node.kind === 'processor');
+    if (!monitor?.onaudioprocess) throw new Error('No monitor');
+    monitor.onaudioprocess({
+      playbackTime,
+      inputBuffer: {
+        getChannelData: (channel) => (channel === 0 ? prefix : native),
+      },
+    });
+  }
   const h = {
     controller,
     model,
@@ -238,34 +260,43 @@ export async function regressionHarness(
       model.seeking = false;
       video.dispatchEvent(new Event('seeked'));
     },
+    feedIdentity(matching = true) {
+      const silence = new Float32Array(2048);
+      emitBlock(silence, silence, model.clock);
+      model.clock += 0.55;
+      for (let i = 0; i < 3; i++) {
+        if (i) {
+          model.clock += interval;
+          model.mediaTime += interval;
+          if (model.playerTime !== undefined) model.playerTime += interval;
+        }
+        const songTime = model.playerTime ?? model.mediaTime - 100;
+        const delay = nodes.find((node) => node.kind === 'delay')!.delayTime
+          .value;
+        emitBlock(
+          silence,
+          matching ? block(Math.max(0, songTime - delay)) : silence,
+          model.clock,
+        );
+      }
+    },
     feedMatches(
       nativeOffset: number | null = 0,
       count = 24,
       playbackTime = model.clock,
+      reuseBlock = false,
     ) {
-      const monitor = nodes.find((n) => n.kind === 'processor');
-      if (!monitor?.onaudioprocess) throw new Error('No monitor');
-      const stride = Math.max(1, Math.round(audioSampleRate / 6000));
-      const toFrame = (seconds: number) =>
-        Math.round((seconds * audioSampleRate) / stride) * stride;
       const initialClock = model.clock;
       for (let i = 0; i < count; i++) {
-        const elapsed = (i * 2048) / audioSampleRate;
+        const elapsed = i * (reuseBlock ? interval * 0.6 : interval);
         model.clock = initialClock + elapsed;
-        const at = toFrame(model.clock - 0.2);
-        const probe = samples.slice(at, at + 2048);
-        const nativeAt = at + toFrame(nativeOffset ?? 0);
+        const at = (reuseBlock ? initialClock : model.clock) - 0.2;
+        const probe = block(at);
         const native =
           nativeOffset === null
             ? new Float32Array(probe.length)
-            : samples.slice(nativeAt, nativeAt + 2048);
-        monitor.onaudioprocess({
-          playbackTime: playbackTime + elapsed,
-          inputBuffer: {
-            getChannelData: (channel: number) =>
-              channel === 0 ? probe : native,
-          },
-        });
+            : block(at + nativeOffset);
+        emitBlock(probe, native, playbackTime + elapsed);
       }
     },
     snapshot() {

@@ -334,9 +334,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       source: AudioBufferSourceNode | undefined,
       gain: GainNode | undefined;
     let bridgeAt = 0;
-    let outgoingMedia: { source: NativeResource; end: number } | undefined;
     let nativeResource: NativeResource | undefined;
     let nativeEmpty = false;
+    let nativeConfirmed = false;
+    let sourceEvidence: { at: number; time: number; count: number } | undefined;
     let decodedBytes = 0,
       decoding = false,
       retriedDecode = false;
@@ -348,6 +349,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       terminal = false;
     let handoffCompleted = false;
     const alignedWindows: number[] = [];
+    let lastAlignedBlock: { prefix: number; native: number } | undefined;
     let sampleRate = 6000,
       stride = 1;
     let reference = new Float32Array();
@@ -833,12 +835,18 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     function watchNativeSeek() {
       mediaTimeWatch ??= watchMediaTime(video, () => {
         syncNativeResource();
-        if (pendingSeek || recovery || hasNextMedia()) stop('external seek');
+        if (
+          pendingSeek ||
+          recovery ||
+          (video.readyState >= 1 &&
+            label(p.getVideoData()?.video_id) === 'next')
+        )
+          stop('external seek');
       });
     }
 
     function seekNative(target: number) {
-      if (!output || terminal || pendingSeek) return false;
+      if (!output || terminal || pendingSeek || !nativeConfirmed) return false;
       if (shouldStopForPause()) {
         stop('paused');
         return false;
@@ -875,7 +883,6 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       const ready = observeNativeReadiness();
       if (
         switchAt != null ||
-        recovery ||
         pendingSeek ||
         !output ||
         !clip ||
@@ -902,11 +909,32 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       // same playback time and backed by a reused audio block.
       lastAnalysisBlock = playbackTime;
       const near = ctx.currentTime - bridgeAt;
+      if (near < 0.1) return;
+      const nativeProbe = sample(inputBuffer.getChannelData(1));
+      if (!nativeConfirmed) {
+        verifyNativeAudio(
+          nativeProbe,
+          playbackTime,
+          output.delay.delayTime.value,
+        );
+        if (nativeConfirmed) {
+          if (recovery) recoverPosition();
+          else startAlignmentSeek(near);
+        }
+        return;
+      }
+      if (recovery || startAlignmentSeek(near)) return;
       const a = match(sample(inputBuffer.getChannelData(0)), near);
-      const b = match(sample(inputBuffer.getChannelData(1)), near);
+      const b = match(nativeProbe, near);
       if (!a || !b) return;
       const delta = (b.at - a.at) / sampleRate;
       if (Math.abs(delta) < 0.0015) {
+        if (
+          lastAlignedBlock &&
+          (!advancesByBlock(lastAlignedBlock.prefix, a.at) ||
+            !advancesByBlock(lastAlignedBlock.native, b.at))
+        )
+          return;
         // Repeated notes can give a block several equally plausible positions.
         // Count recent unique matches across short gaps, with a fresh match at
         // the switch. A confirmed mismatch below clears the entire run.
@@ -922,6 +950,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         )
           alignedWindows.shift();
         alignedWindows.push(playbackTime);
+        lastAlignedBlock = { prefix: a.at, native: b.at };
         if (
           alignedWindows.length < 24 ||
           near < 5 ||
@@ -940,6 +969,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         return;
       }
       alignedWindows.length = 0;
+      lastAlignedBlock = undefined;
       if (++corrections > 10) return;
       const requestedDelay = output.delay.delayTime.value + delta;
       if (requestedDelay >= 0 && requestedDelay < 1) {
@@ -954,28 +984,48 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       }
     }
 
-    function alignNative() {
-      if (
-        !output ||
-        !clip ||
-        !source ||
-        switchAt != null ||
-        recovery ||
-        terminal ||
-        !nativeReady()
-      )
-        return;
-      const near = ctx.currentTime - bridgeAt;
-      // Drain the previous song's delayed tail before changing the native delay.
-      if (near < 0.1) return;
-      if (seekAt == null && near + 0.8 < clip.duration) {
-        seekAt = time();
-        lastAdjust = ctx.currentTime;
-        output.delay.delayTime.value = 0;
-        seekNative(video.currentTime + near - p.getCurrentTime() + 0.38);
+    function advancesByBlock(previous: number, next: number) {
+      return next - previous >= analysisFrames / (2 * stride);
+    }
+
+    function verifyNativeAudio(
+      probe: Float32Array,
+      playbackTime: number,
+      delay: number,
+    ) {
+      const expected = Math.max(0, p.getCurrentTime() - delay);
+      const matching = Number.isFinite(expected)
+        ? match(probe, expected)
+        : undefined;
+      const matchedTime = matching ? matching.at / sampleRate : Infinity;
+      if (!matching || Math.abs(matchedTime - expected) > 0.45) {
+        sourceEvidence = undefined;
         return;
       }
-      if (monitor || (!seekDone && time() - (seekAt ?? 0) <= 600)) return;
+      if (sourceEvidence && playbackTime - sourceEvidence.time > evidenceGap)
+        sourceEvidence = undefined;
+      if (sourceEvidence && !advancesByBlock(sourceEvidence.at, matching.at))
+        return;
+      sourceEvidence = {
+        at: matching.at,
+        time: playbackTime,
+        count: (sourceEvidence?.count ?? 0) + 1,
+      };
+      if (sourceEvidence.count >= 3) nativeConfirmed = true;
+    }
+
+    function startAlignmentSeek(near: number) {
+      if (!output || !clip || seekAt != null || near + 0.8 >= clip.duration)
+        return false;
+      seekAt = time();
+      lastAdjust = ctx.currentTime;
+      output.delay.delayTime.value = 0;
+      seekNative(video.currentTime + near - p.getCurrentTime() + 0.38);
+      return true;
+    }
+
+    function monitorNative() {
+      if (!output || !source || monitor || terminal) return;
       output.refresh();
       splitter = ctx.createChannelSplitter(2);
       const nativeSplitter = ctx.createChannelSplitter(2);
@@ -1028,7 +1078,6 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       const tail = usingOutput ? output.delay.delayTime.value : 0;
       bridgeAt = ctx.currentTime + tail;
       nativeResource = readNativeResource();
-      outgoingMedia = { source: nativeResource, end: video.currentTime };
       nativeEmpty = video.readyState === 0;
       output.gate.gain.cancelScheduledValues(ctx.currentTime);
       output.gate.gain.setValueAtTime(0, bridgeAt);
@@ -1042,6 +1091,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       bridging = true;
       watchNativeSeek();
       source.start(bridgeAt);
+      monitorNative();
       state.endedEpoch = Date.now() + Math.round(tail * 1000);
       add('bridge-start', { seconds: clip.duration });
     }
@@ -1063,19 +1113,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     }
 
     function hasNextMedia() {
-      if (
-        !outgoingMedia ||
-        !nativeResource ||
-        video.ended ||
-        video.readyState < 1 ||
-        label(p.getVideoData()?.video_id) !== 'next'
-      )
-        return false;
-      // An emptied event retires pending operations. It does not prove the
-      // next track owns the media, since the outgoing URL can be reloaded.
-      if (sameNativeResource(outgoingMedia.source, nativeResource))
-        return video.currentTime > outgoingMedia.end + seekTolerance;
-      return Boolean(nativeResource.url || nativeResource.provider);
+      return nativeConfirmed && label(p.getVideoData()?.video_id) === 'next';
     }
 
     function nativePlayable() {
@@ -1091,7 +1129,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     }
 
     function nativeReady() {
-      return nativePlayable() && hasNextMedia();
+      return nativePlayable();
     }
 
     function observeNativeReadiness() {
@@ -1103,7 +1141,9 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
 
     function invalidateAlignment() {
       analysisReady = false;
+      sourceEvidence = undefined;
       alignedWindows.length = 0;
+      lastAlignedBlock = undefined;
       if (monitor) drainOnResume = true;
       if (switchAt == null) return;
       const now = ctx.currentTime;
@@ -1116,6 +1156,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     }
 
     function retireNativeOperations() {
+      nativeConfirmed = false;
       pendingSeek = undefined;
       seekAt = undefined;
       seekDone = false;
@@ -1164,6 +1205,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       output.gate.gain.cancelScheduledValues(ctx.currentTime);
       output.gate.gain.setValueAtTime(0, ctx.currentTime);
       output.delay.delayTime.value = 0;
+      if (!nativeConfirmed) invalidateAlignment();
       watchNativeSeek();
       recoverPosition();
     }
@@ -1174,7 +1216,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         stop('transition timed out');
         return;
       }
-      if (!hasNextMedia()) return;
+      if (!hasNextMedia()) {
+        releasePlayableNative(recovery);
+        return;
+      }
       if (recovery.seekDeadline != null) {
         if ((seekDone && nativeReady()) || time() >= recovery.seekDeadline)
           stop('native position fallback');
@@ -1413,7 +1458,6 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         completeHandoff();
         return;
       }
-      if (bridging && switchAt == null && track === 'next') alignNative();
       if (
         preload == null &&
         track === 'current' &&
