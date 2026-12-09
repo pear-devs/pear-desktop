@@ -147,41 +147,36 @@ export const fetchLyrics = (info: SongInfo) => {
   });
 };
 
-export const retrySearch = (provider: ProviderName, info: SongInfo) => {
-  setLyricsStore('lyrics', (old) => {
-    const pCache = {
-      state: 'fetching',
-      data: null,
-      error: null,
-    };
+// The latest retry of each video and provider; an older one that finishes
+// later must not overwrite its result
+const latestRetries = new Map<string, symbol>();
 
-    return {
-      ...old,
-      [provider]: pCache,
-    };
-  });
+export const retrySearch = (provider: ProviderName, info: SongInfo) => {
+  const retryKey = `${info.videoId}:${provider}`;
+  const retry = Symbol(retryKey);
+  latestRetries.set(retryKey, retry);
+
+  const setProviderState = (state: ProviderState) => {
+    // The song may have changed while searching
+    if (getSongInfo().videoId !== info.videoId) return;
+    setLyricsStore('lyrics', (old) => ({ ...old, [provider]: state }));
+  };
+
+  setProviderState({ state: 'fetching', data: null, error: null });
 
   const cached = searchCache.get(info.videoId)?.data[provider];
   if (cached) Object.assign(cached, { state: 'fetching', data: null });
 
+  const finish = (state: ProviderState) => {
+    if (latestRetries.get(retryKey) !== retry) return;
+    latestRetries.delete(retryKey);
+
+    if (cached) Object.assign(cached, state);
+    setProviderState(state);
+  };
+
   providers[provider]
     .search(info)
-    .then((res) => {
-      if (cached) Object.assign(cached, { state: 'done', data: res });
-      setLyricsStore('lyrics', (old) => {
-        return {
-          ...old,
-          [provider]: { state: 'done', data: res, error: null },
-        };
-      });
-    })
-    .catch((error: Error) => {
-      if (cached) Object.assign(cached, { state: 'error', data: null, error });
-      setLyricsStore('lyrics', (old) => {
-        return {
-          ...old,
-          [provider]: { state: 'error', data: null, error },
-        };
-      });
-    });
+    .then((res) => finish({ state: 'done', data: res, error: null }))
+    .catch((error: Error) => finish({ state: 'error', data: null, error }));
 };

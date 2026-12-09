@@ -102,7 +102,11 @@ const [hasManuallySwitchedProvider, setHasManuallySwitchedProvider] =
 export const LyricsPicker = (props: {
   setStickRef: Setter<HTMLElement | null>;
 }) => {
-  const [videoId, setVideoId] = createSignal<string | null>(null);
+  // Seeded from the current song, since the picker can mount mid-song (after
+  // its videodatachange has already fired)
+  const [videoId, setVideoId] = createSignal<string | null>(
+    getSongInfo().videoId || null,
+  );
   const [starredProvider, setStarredProvider] =
     createSignal<ProviderName | null>(null);
 
@@ -223,6 +227,7 @@ export const LyricsPicker = (props: {
       {(at) => (
         <Portal mount={document.body}>
           <mdui-menu
+            class="lyrics-language-menu"
             selects="single"
             style={{
               'position': 'fixed',

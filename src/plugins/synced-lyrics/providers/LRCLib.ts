@@ -121,7 +121,9 @@ const parseTimedLines = (item: LRCLIBItem) => {
   } catch {
     // Treat unparsable synced lyrics as missing.
   }
-  if (!lines?.length) lines = undefined;
+  // Timed lyrics with no text at all are missing (so plain lyrics are used);
+  // blank lines among real ones are kept as instrumental breaks
+  if (!lines?.some((l) => l.text.trim())) lines = undefined;
 
   const lrcText = lines?.map((l) => l.text).join('\n') ?? '';
   const plainText = item.plainLyrics ?? '';
@@ -326,7 +328,14 @@ export class LRCLib implements LyricProvider {
       fresh.forEach((item) => seen.add(item.id));
       candidates.push(...this.toCandidates(fresh, songInfo));
 
-      // Stop once a result passes every check, not just any result
+      // Stop once a result passes every check, not just any result. Without a
+      // preferred language, a romanized match from the album search doesn't
+      // stop the track-only one, which may find the lyrics in the song's own
+      // script (and so let the user pick between them).
+      const isGoodLanguage = (c: Candidate) =>
+        preferred
+          ? c.language === preferred
+          : c.language !== 'romanized' || !params.album_name;
       if (
         candidates.some(
           (c) =>
@@ -334,7 +343,7 @@ export class LRCLib implements LyricProvider {
             c.consistent &&
             c.titleMatches &&
             !c.versionMismatch &&
-            (!preferred || c.language === preferred),
+            isGoodLanguage(c),
         )
       ) {
         break;
