@@ -74,6 +74,11 @@ interface NativePause {
   held?: boolean;
   seek?: { target: number; at: number; sawSeeking: boolean };
 }
+interface HeldNativePosition {
+  position?: number;
+  reloading: boolean;
+  resumeDeadline?: number;
+}
 interface NativePosition {
   position: number;
   wallTime: number;
@@ -169,7 +174,7 @@ function playerPaused(p: GaplessPlayer, video: HTMLVideoElement) {
 function watchMediaProperty(
   video: HTMLVideoElement,
   property: 'currentTime' | 'playbackRate',
-  onWrite: () => void,
+  onWrite: (value: number) => void,
 ) {
   const own = Object.getOwnPropertyDescriptor(video, property);
   const descriptor:
@@ -188,7 +193,7 @@ function watchMediaProperty(
   let observing = true;
   const observedSet = function (this: HTMLMediaElement, value: number) {
     set.call(this, value);
-    if (this === video && observing) onWrite();
+    if (this === video && observing) onWrite(value);
   };
 
   try {
@@ -281,7 +286,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           cursor?: NativePosition;
           pause?: NativePause;
           pendingPause?: NativePosition;
-          releaseOnResume?: boolean;
+          heldPosition?: HeldNativePosition;
         }
       | undefined;
     let pauseTimeWatch: ReturnType<typeof watchMediaProperty>;
@@ -469,12 +474,21 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       return false;
     }
 
-    function releasePositionControl() {
+    function releasePositionControl(position?: number, reloading = false) {
       const p = document.querySelector<GaplessPlayer>('#movie_player');
+      const id = p?.getVideoData?.()?.video_id;
+      const sameTrack = id === target || (!id && !!retained?.heldPosition);
+      const requested =
+        sameTrack && position != null && Number.isFinite(position)
+          ? Math.max(0, position)
+          : undefined;
       if (
         !retained ||
         !p ||
-        (!retained.releaseOnResume && video.paused && video.readyState > 0) ||
+        (!retained.heldPosition &&
+          requested == null &&
+          video.paused &&
+          video.readyState > 0) ||
         !playerPaused(p, video)
       ) {
         result.release();
@@ -482,8 +496,12 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       }
       // Once held, only the player's resume may release the mute. A replacement
       // resource can be paused at loadedmetadata and then start playing again.
-      if (retained.releaseOnResume) return;
-      retained.releaseOnResume = true;
+      if (retained.heldPosition) {
+        if (requested != null) retained.heldPosition.position = requested;
+        if (reloading) retained.heldPosition.reloading = true;
+        return;
+      }
+      retained.heldPosition = { position: requested, reloading };
       retained.pause = undefined;
       retained.pendingPause = undefined;
       const now = ctx.currentTime;
@@ -492,17 +510,77 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       delay.delayTime.value = 0;
     }
 
+    function resumeHeldPosition(
+      p: GaplessPlayer,
+      retainedOutput: NonNullable<typeof retained>,
+      held: HeldNativePosition,
+      event?: Event,
+    ) {
+      const resource = readNativeResource(video);
+      if (
+        event?.type === 'emptied' ||
+        video.readyState === 0 ||
+        !sameNativeResource(retainedOutput.resource, resource)
+      ) {
+        held.reloading = true;
+        retainedOutput.resource = resource;
+      } else if (event?.type === 'playing') held.reloading = false;
+
+      const id = p.getVideoData?.()?.video_id;
+      if (id && id !== target) held.position = undefined;
+      // Startup seeks belong to the new resource. A subsequent live native
+      // seek can supersede the saved selection, as can an explicit JS write.
+      if (
+        id === target &&
+        !held.reloading &&
+        video.seeking &&
+        event?.type === 'seeking'
+      )
+        held.position = video.currentTime;
+
+      if (playerPaused(p, video)) {
+        held.resumeDeadline = undefined;
+        return;
+      }
+      if (held.position == null) {
+        result.release();
+        return;
+      }
+      held.resumeDeadline ??= performance.now() + recoveryTimeoutMs;
+      if (id === target && video.readyState > 0 && !video.seeking) {
+        if (
+          Math.abs(video.currentTime - held.position) <=
+          128 / ctx.sampleRate
+        ) {
+          result.release();
+          return;
+        }
+        const pause: NativePause = { heard: held.position, settled: false };
+        retainedOutput.heldPosition = undefined;
+        retainedOutput.pause = pause;
+        if (restoreHeardPosition(pause)) return;
+        retainedOutput.pause = undefined;
+        retainedOutput.heldPosition = held;
+      }
+      if (performance.now() >= held.resumeDeadline) result.release();
+    }
+
     function updateRetained(p: GaplessPlayer, event?: Event) {
       if (!retained) return;
+      if (retained.heldPosition) {
+        resumeHeldPosition(p, retained, retained.heldPosition, event);
+        return;
+      }
       const id = p.getVideoData?.()?.video_id;
-      if (
-        retained.releaseOnResume ||
-        (video.seeking && !retained.pause?.seek) ||
+      const resourceChanged =
         video.readyState === 0 ||
-        !sameNativeResource(retained.resource, readNativeResource(video)) ||
-        (id && target && id !== target)
-      ) {
-        releasePositionControl();
+        !sameNativeResource(retained.resource, readNativeResource(video));
+      if (resourceChanged || (id && target && id !== target)) {
+        releasePositionControl(undefined, resourceChanged);
+        return;
+      }
+      if (video.seeking && !retained.pause?.seek) {
+        releasePositionControl(video.currentTime);
         return;
       }
       const paused = playerPaused(p, video);
@@ -526,7 +604,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
                 clockAllowance
               : 0;
           if (advance < -seekTolerance || advance > possible + seekTolerance) {
-            releasePositionControl();
+            releasePositionControl(position.position);
             return;
           }
         }
@@ -634,8 +712,13 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     function onControl(event: Event) {
       if (event.type === 'volumechange') result.update();
       else if (retained) {
-        if (retained.releaseOnResume || event.type === 'emptied') {
-          releasePositionControl();
+        if (retained.heldPosition) {
+          const p = document.querySelector<GaplessPlayer>('#movie_player');
+          if (p) updateRetained(p, event);
+          return;
+        }
+        if (event.type === 'emptied') {
+          releasePositionControl(undefined, true);
           return;
         }
         const pause = retained.pause;
@@ -650,11 +733,11 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
             atSeekTarget(video.currentTime, pause.seek.target)
           )
             pause.seek.sawSeeking = true;
-          else releasePositionControl();
+          else releasePositionControl(video.currentTime);
           return;
         }
         if (event.type === 'seeked' && !pause?.seek) {
-          releasePositionControl();
+          releasePositionControl(video.currentTime);
           return;
         }
         if (event.type === 'seeked' && pause?.seek && !video.seeking) {
@@ -668,7 +751,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
               advance < 0 ||
               advance > maxAdvance + seekTolerance)
           ) {
-            releasePositionControl();
+            releasePositionControl(video.currentTime);
             return;
           }
           pause.seek = undefined;
