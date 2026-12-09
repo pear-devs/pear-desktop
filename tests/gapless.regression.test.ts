@@ -596,7 +596,13 @@ for (const notification of ['emptied', 'poll'] as const) {
   });
 }
 
-for (const state of ['queued', 'drained', 'manual seek'] as const) {
+for (const state of [
+  'queued',
+  'drained',
+  'manual seek',
+  'late seek notification',
+  'rapid resume',
+] as const) {
   test(`a user pause after post-gate rebuffering resumes at the owned position (${state})`, async () => {
     await prepareSwitch();
     const result = await page.evaluate((state) => {
@@ -608,31 +614,44 @@ for (const state of ['queued', 'drained', 'manual seek'] as const) {
       const buffering = harness.snapshot();
       const writes = [...buffering.seeks];
       if (state === 'drained') harness.model.clock += 0.25;
+      if (state === 'late seek notification') harness.model.mediaTime = 160;
       harness.model.playerState = 2;
       harness.pause();
       const paused = harness.snapshot();
       if (harness.model.seeking) {
         harness.video.dispatchEvent(new Event('seeking'));
         if (state === 'manual seek') harness.video.currentTime = 160;
-        harness.finishSeek();
+        if (state !== 'rapid resume') harness.finishSeek();
       }
       harness.model.clock += 0.05;
       harness.model.paused = false;
       harness.model.ready = 4;
       harness.model.playerState = 1;
       harness.video.dispatchEvent(new Event('playing'));
-      return { buffering, writes, paused, resumed: harness.snapshot() };
+      const beforeSeeked = harness.snapshot();
+      if (state === 'rapid resume') harness.finishSeek();
+      return {
+        buffering,
+        writes,
+        paused,
+        beforeSeeked,
+        resumed: harness.snapshot(),
+      };
     }, state);
     expect(result.buffering.gate).toBe(1);
-    expect(result.paused.gate).toBe(0);
+    expect(result.paused.gate).toBe(state === 'late seek notification' ? 1 : 0);
     expect(result.resumed.gate).toBe(1);
+    if (state === 'rapid resume') expect(result.beforeSeeked.gate).toBe(1);
     expect(result.resumed.delay).toBe(0);
     const heard = result.buffering.mediaTime - (state === 'drained' ? 0 : 0.2);
     expect(result.resumed.mediaTime).toBeCloseTo(
-      state === 'manual seek' ? 160 : heard,
+      state === 'manual seek' || state === 'late seek notification'
+        ? 160
+        : heard,
       6,
     );
-    if (state !== 'drained') result.writes.push(heard);
+    if (state !== 'drained' && state !== 'late seek notification')
+      result.writes.push(heard);
     if (state === 'manual seek') result.writes.push(160);
     expect(result.resumed.seeks).toEqual(result.writes);
   });

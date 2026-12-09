@@ -209,11 +209,18 @@ for (const action of [
       const h = (
         window as unknown as {
           harness: {
-            model: { next: string; id: string; blocked: boolean };
+            model: {
+              next: string;
+              id: string;
+              blocked: boolean;
+              position: number;
+            };
             video: HTMLVideoElement;
           };
         }
       ).harness;
+      // Keep the launcher outside the preload window while checking cleanup.
+      h.model.position = 140;
       if (action === 'queue') h.model.next = 'replacement';
       if (action === 'seek') h.video.dispatchEvent(new Event('seeking'));
       if (action === 'skip') h.model.id = 'manual-skip';
@@ -402,24 +409,40 @@ for (const explicitPause of [false, true]) {
   });
 }
 
-for (const pauseMs of [100, 600]) {
-  test(`committed native output resumes from the last audible PCM (${pauseMs}ms pause)`, async () => {
+for (const { pauseMs, variation } of [
+  { pauseMs: 100, variation: undefined },
+  { pauseMs: 600, variation: undefined },
+  { pauseMs: 100, variation: 'faster' },
+  { pauseMs: 100, variation: 'slower' },
+  { pauseMs: 600, variation: 'late pause' },
+  { pauseMs: 80, variation: 'rapid resume' },
+] as const) {
+  test(`committed native output resumes from the last audible PCM (${variation ?? `${pauseMs}ms pause`})`, async () => {
+    const fixture = 'http://127.0.0.1/gapless-audio-fixture';
+    await page.route(fixture, (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        body: '<title>Gapless PCM fixture</title>',
+      }),
+    );
+    await page.goto(fixture);
     const result = await page.evaluate(
-      async ({ modules, pauseMs }) => {
+      async ({ modules, pauseMs, variation }) => {
         const { checkDelayedNativeStartup } = await import(
           modules['gapless-startup']
         );
-        return (await checkDelayedNativeStartup(modules, false, pauseMs))
-          .pauseContinuity as {
+        return (
+          await checkDelayedNativeStartup(modules, false, pauseMs, variation)
+        ).pauseContinuity as {
           lastHeard: number;
           firstResumed: number;
           silence: number;
           delayAfter: number;
         };
       },
-      { modules, pauseMs },
+      { modules, pauseMs, variation },
     );
-    expect(result.silence).toBeLessThan(1e-6);
+    if (variation !== 'rapid resume') expect(result.silence).toBeLessThan(1e-6);
     expect(Math.abs(result.firstResumed - result.lastHeard)).toBeLessThan(
       0.045,
     );

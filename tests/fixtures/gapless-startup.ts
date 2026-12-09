@@ -4,6 +4,7 @@ export async function checkDelayedNativeStartup(
   modules: Record<string, string>,
   explicitPause: boolean,
   pauseMs?: number,
+  variation?: 'faster' | 'slower' | 'late pause' | 'rapid resume',
 ) {
   const { createGaplessPlayback } = await import(modules.controller);
   const { concat, frame, mediaHeader } = await import(modules['gapless-ump']);
@@ -133,26 +134,97 @@ export async function checkDelayedNativeStartup(
     // Exercise a known nonzero delay on the real, already committed route.
     delay!.delayTime.value = 0.32;
     await wait(450);
-    const pcm: number[] = [];
-    const capture = context.createScriptProcessor(1024, 1, 1);
-    capture.onaudioprocess = ({ inputBuffer }) =>
-      pcm.push(...inputBuffer.getChannelData(0));
-    analyser.connect(capture).connect(context.destination);
-    await until(
-      () => pcm.length >= context.sampleRate * 0.12,
-      'No PCM capture',
+    // Capture in the audio render thread, including while the page thread is busy.
+    const recorder = URL.createObjectURL(
+      new Blob(
+        [
+          `
+      class Recorder extends AudioWorkletProcessor {
+        constructor() {
+          super();
+          this.blocks = [];
+          this.port.onmessage = () => {
+            const joined = new Float32Array(this.blocks.length * 128);
+            this.blocks.forEach((block, i) => joined.set(block, i * 128));
+            this.port.postMessage(joined, [joined.buffer]);
+          };
+        }
+        process(inputs) {
+          const channel = inputs[0][0];
+          if (channel) this.blocks.push(channel.slice());
+          return true;
+        }
+      }
+      registerProcessor('pause-test-recorder', Recorder);
+    `,
+        ],
+        { type: 'text/javascript' },
+      ),
     );
+    try {
+      await context.audioWorklet.addModule(recorder);
+    } finally {
+      URL.revokeObjectURL(recorder);
+    }
+    const capture = new AudioWorkletNode(context, 'pause-test-recorder');
+    analyser.connect(capture).connect(context.destination);
+    await wait(160);
+    const blockMainThread = (duration: number) => {
+      const end = performance.now() + duration;
+      while (performance.now() < end) {
+        /* Simulate a busy renderer. */
+      }
+    };
+    let resumed: Promise<void> | undefined;
+    if (variation === 'rapid resume') {
+      // Briefly withhold a seekable range so the audio around the pause can be
+      // identified independently of how fast the native decoder seeks.
+      const availableAt = performance.now() + 45;
+      const nativeSeekable = Object.getOwnPropertyDescriptor(
+        HTMLMediaElement.prototype,
+        'seekable',
+      )!.get!;
+      Object.defineProperty(video, 'seekable', {
+        get: () =>
+          performance.now() < availableAt
+            ? { length: 0 }
+            : nativeSeekable.call(video),
+      });
+      video.addEventListener(
+        'seeked',
+        () => {
+          model.state = 1;
+          resumed = video.play();
+          blockMainThread(210);
+        },
+        { capture: true, once: true },
+      );
+    }
     const nativeBeforePause = video.currentTime;
+    if (variation === 'faster') video.playbackRate = 2;
+    if (variation === 'slower') video.playbackRate = 0.5;
     model.state = 2;
     video.pause();
+    if (variation === 'late pause') blockMainThread(360);
     await wait(ms);
+    if (variation === 'rapid resume')
+      await until(
+        () => resumed != null,
+        'No rapid resume during seeked dispatch',
+      );
     const silence = energy();
     model.state = 1;
-    await video.play();
+    if (variation === 'faster' || variation === 'slower')
+      video.playbackRate = 1;
+    await (resumed ?? video.play());
     await wait(480);
-    capture.onaudioprocess = null;
+    const pcm = await new Promise<Float32Array>((resolve) => {
+      capture.port.onmessage = ({ data }) => resolve(data);
+      capture.port.postMessage(null);
+    });
     analyser.disconnect(capture);
     capture.disconnect();
+    capture.port.close();
 
     // Locate the two sides of the muted interval, then match actual PCM back
     // to the WAV. Keep the correlation windows clear of either gate edge.
