@@ -37,9 +37,10 @@ authoritative. The controller checks it on media events or the next polling
 tick, even when `video.paused` has not yet changed. Missing/unknown state still
 cancels a paused media element.
 Temporary sources, analysis nodes and network observers are
-released after handoff. A scheduled switch is counted as successful only after
-it completes. Cancelling an attempt cancels its gate schedule and restores native
-output. The native delay-to-analysis input edge is removed independently before
+released after handoff. Fresh contradictory audio invalidates a scheduled switch
+while both gates can still be changed. Position ownership passes to the native
+player at the scheduled audio-clock time. Success is recorded after the switch
+settles. The native delay-to-analysis input edge is removed independently before
 releasing output, on both completion and cancellation. If the prefix runs out
 before alignment, the controller remembers how much played and waits for the
 incoming media and its seekable range. Media resource changes retire outstanding
@@ -47,8 +48,10 @@ seeks and waveform evidence. The controller requires matches across a short
 span of the next-song prefix before it issues an automatic seek. A recovery seek
 starts just before the heard position so that fresh native audio can confirm the
 destination while the output stays muted. A failed or cancelled transition
-restores the position before its first automatic seek when that position remains
-seekable on the same resource. A new user seek takes precedence. The controller
+can restore an owned seek on the same resource while the native gate remains
+closed. Recent aligned audio can preserve the prefix position when the user
+interrupts the bridge. A discontinuous native position change takes precedence
+even before its seek event arrives. The controller
 returns to ordinary playback if the playable source cannot be verified or the
 position cannot be recovered within the bounded wait. The fallback may contain a
 pause after the prefix ends, including its verification preroll.
