@@ -8,6 +8,7 @@ export async function checkDelayedNativeStartup(
     | 'faster'
     | 'slower'
     | 'late pause'
+    | 'pause with a stale event timestamp'
     | 'rapid resume'
     | 'batched rates'
     | 'batched pauses'
@@ -492,6 +493,17 @@ export async function checkDelayedNativeStartup(
     }
     if (!heldReload) {
       model.state = 2;
+      if (variation === 'pause with a stale event timestamp') {
+        video.addEventListener(
+          'pause',
+          (event) => {
+            Object.defineProperty(event, 'timeStamp', {
+              value: event.timeStamp - 180,
+            });
+          },
+          { capture: true, once: true },
+        );
+      }
       if (lateNativePause) {
         await until(() => energy() < 1e-8, 'No output mute for player pause');
         const positionAtMute = video.currentTime;

@@ -340,7 +340,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           resource: NativeResource;
           cursor?: NativePosition;
           pause?: NativePause;
-          pendingPause?: NativePosition;
+          pendingPause?: NativePosition & { staleStopAt?: number };
           heldPosition?: HeldNativePosition;
         }
       | undefined;
@@ -796,6 +796,16 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       if (performance.now() >= held.resumeDeadline) result.release();
     }
 
+    function mutePendingPause(
+      retainedOutput: NonNullable<typeof retained>,
+      position: NativePosition,
+      staleStopAt?: number,
+    ) {
+      retainedOutput.pendingPause = { ...position, staleStopAt };
+      gate.gain.cancelScheduledValues(position.audioTime);
+      gate.gain.setValueAtTime(0, position.audioTime);
+    }
+
     function updateRetained(p: GaplessPlayer, event?: Event) {
       if (!retained) return;
       if (retained.heldPosition) {
@@ -858,9 +868,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
             ) {
               // The raw clock cannot place a stall inside this interval. Mute
               // now and let queued media events describe the unheard window.
-              retained.pendingPause = position;
-              gate.gain.cancelScheduledValues(position.audioTime);
-              gate.gain.setValueAtTime(0, position.audioTime);
+              mutePendingPause(retained, position);
               return;
             }
           }
@@ -883,6 +891,22 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
               (pendingPause ?? position).position - previous.position >
                 mediaElapsed(previous.audioTime, stopAt) + seekTolerance);
           if (event?.isTrusted && event.type === 'play') return;
+          if (staleStop && paused && video.paused) {
+            // Silence the current pause. A historical stop only counts
+            // toward the unheard delay once a matching resume is observed.
+            if (!pendingPause) mutePendingPause(retained, position, stopAt);
+            return;
+          }
+          if (
+            pendingPause?.staleStopAt != null &&
+            event?.isTrusted &&
+            event.type === 'playing' &&
+            stopAt > pendingPause.staleStopAt &&
+            stopAt <= pendingPause.audioTime
+          ) {
+            recordChange(activity, pendingPause.staleStopAt, 0);
+            pendingPause.staleStopAt = undefined;
+          }
           trackMotion(
             pendingPause && !event ? pendingPause : position,
             previous,
@@ -956,7 +980,13 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         if (pause.settled && paused) armPauseOutput(pause, true);
       }
       if (!pause.settled && (video.paused || !paused)) {
-        if (restoreHeardPosition(pause, wasHeld && !video.paused)) return;
+        if (
+          restoreHeardPosition(
+            pause,
+            !video.paused && (wasHeld || !!pendingPause),
+          )
+        )
+          return;
         if (!paused) result.release();
       } else if (!paused && !video.paused) result.release();
     }

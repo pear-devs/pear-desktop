@@ -896,7 +896,7 @@ test('a brief faster rate cannot disguise a completed user seek as playback', as
   expect(result.paused.seeks).toEqual(result.writes);
 });
 
-test('a late stop event preceding an observed resumption cannot start pause recovery', async () => {
+test('a late stop event mutes the current pause without using its stale position', async () => {
   await prepareSwitch();
   await page.evaluate(() => {
     harness.model.clock += 0.3;
@@ -920,6 +920,7 @@ test('a late stop event preceding an observed resumption cannot start pause reco
     harness.timedEvent('pause', 0);
     return { position, stale, paused: harness.snapshot() };
   });
+  expect(result.stale.gate).toBe(0);
   expect(result.stale.mediaTime).toBe(result.position);
   expect(result.paused.mediaTime).toBeCloseTo(result.position - 0.085, 2);
 });

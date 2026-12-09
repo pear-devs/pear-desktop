@@ -477,6 +477,7 @@ for (const { pauseMs, variation } of [
   { pauseMs: 100, variation: 'batched rates' },
   { pauseMs: 150, variation: 'batched pauses' },
   { pauseMs: 600, variation: 'late pause' },
+  { pauseMs: 55, variation: 'pause with a stale event timestamp' },
   { pauseMs: 100, variation: 'zero-delay player pause' },
   { pauseMs: 100, variation: 'zero-delay player pause without native pause' },
   { pauseMs: 100, variation: 'zero-delay player pause with a seek on resume' },
