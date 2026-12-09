@@ -347,7 +347,10 @@ export async function checkDelayedNativeStartup(
         firstSeekWithoutId
           ? 'loadedmetadata'
           : 'seeked';
-      const startupComplete = nextEvent(startupEvent);
+      const returnToStartup = variation === 'return to startup position';
+      const startupComplete = returnToStartup
+        ? undefined
+        : nextEvent(startupEvent);
       // The same source's native startup seek must not replace the user anchor.
       if (
         startupEvent === 'seeked' &&
@@ -362,36 +365,52 @@ export async function checkDelayedNativeStartup(
             : selected - 0.35,
         );
       if (seekBeforePlaying) {
-        if (
-          variation === 'seek during startup' ||
-          variation === 'return to startup position'
-        ) {
+        if (variation === 'seek during startup' || returnToStartup) {
           video.addEventListener(
             'seeking',
-            (startupNotification) => {
-              if (!video.seeking || Math.abs(video.currentTime - 114.65) > 0.01)
+            () => {
+              if (
+                (!returnToStartup && !video.seeking) ||
+                Math.abs(video.currentTime - 114.65) > 0.01
+              )
                 return;
               selected = 168;
               nativeSeek.call(video, selected);
-              if (variation === 'return to startup position') {
-                video.addEventListener(
-                  'seeking',
-                  function returnToStart(event) {
-                    if (event === startupNotification) return;
-                    video.removeEventListener('seeking', returnToStart);
-                    selected = 114.65;
-                    nativeSeek.call(video, selected);
-                  },
-                );
-              }
             },
             { capture: true, once: true },
           );
-          await startupComplete;
-          if (
-            selected !==
-            (variation === 'return to startup position' ? 114.65 : 168)
-          )
+          if (returnToStartup) {
+            let returnCompleted = false;
+            video.addEventListener(
+              'seeked',
+              function onReturnSeeked(event) {
+                if (!event.isTrusted || video.seeking) return;
+                if (
+                  selected === 168 &&
+                  Math.abs(video.currentTime - 168) < 0.01
+                ) {
+                  // Returning to the startup target while both native seeks
+                  // are pending can leave Chromium without a completion.
+                  // Capture keeps the return ahead of the controller's
+                  // observation of the intermediate seek's completion.
+                  selected = 114.65;
+                  nativeSeek.call(video, selected);
+                } else if (
+                  selected === 114.65 &&
+                  Math.abs(video.currentTime - 114.65) < 0.01
+                ) {
+                  returnCompleted = true;
+                  video.removeEventListener('seeked', onReturnSeeked, true);
+                }
+              },
+              true,
+            );
+            await until(
+              () => returnCompleted,
+              'The return to the startup position did not settle',
+            );
+          } else await startupComplete;
+          if (selected !== (returnToStartup ? 114.65 : 168))
             throw Error('The user seek did not overlap the startup seek');
         } else if (variation === 'seek before startup position is observed') {
           video.addEventListener(
