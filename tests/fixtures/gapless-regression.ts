@@ -15,6 +15,7 @@ export async function regressionHarness(
     currentSrc: 'fixture:a',
     playerState: undefined as number | undefined,
     ready: 4,
+    readinessReads: 0,
     seekableStart: 0,
     seekableEnd: 300,
     seekableReads: 0,
@@ -38,7 +39,13 @@ export async function regressionHarness(
     paused: { configurable: true, get: () => model.paused },
     ended: { configurable: true, get: () => model.ended },
     currentSrc: { configurable: true, get: () => model.currentSrc },
-    readyState: { configurable: true, get: () => model.ready },
+    readyState: {
+      configurable: true,
+      get: () => {
+        model.readinessReads++;
+        return model.ready;
+      },
+    },
     seekable: {
       configurable: true,
       get: () => {
@@ -241,21 +248,25 @@ export async function regressionHarness(
       const stride = Math.max(1, Math.round(audioSampleRate / 6000));
       const toFrame = (seconds: number) =>
         Math.round((seconds * audioSampleRate) / stride) * stride;
-      const at = toFrame(model.clock - 0.2);
-      const probe = samples.slice(at, at + 2048);
-      const nativeAt = at + toFrame(nativeOffset ?? 0);
-      const native =
-        nativeOffset === null
-          ? new Float32Array(probe.length)
-          : samples.slice(nativeAt, nativeAt + 2048);
-      for (let i = 0; i < count; i++)
+      const initialClock = model.clock;
+      for (let i = 0; i < count; i++) {
+        const elapsed = (i * 2048) / audioSampleRate;
+        model.clock = initialClock + elapsed;
+        const at = toFrame(model.clock - 0.2);
+        const probe = samples.slice(at, at + 2048);
+        const nativeAt = at + toFrame(nativeOffset ?? 0);
+        const native =
+          nativeOffset === null
+            ? new Float32Array(probe.length)
+            : samples.slice(nativeAt, nativeAt + 2048);
         monitor.onaudioprocess({
-          playbackTime,
+          playbackTime: playbackTime + elapsed,
           inputBuffer: {
             getChannelData: (channel: number) =>
               channel === 0 ? probe : native,
           },
         });
+      }
     },
     snapshot() {
       return {

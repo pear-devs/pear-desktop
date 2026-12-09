@@ -16,16 +16,15 @@ prefix and native audio share downstream audio-plugin connections. Global
 `AudioContext` prototypes are not replaced. No capture stream or second playback
 context is created, and the application's context is never closed by cleanup.
 
-Handoff requires 24 recent, unambiguous matching analysis windows, an offset
+Handoff requires 24 recent, unambiguous matches at distinct analysis times, an offset
 below 1.5 ms, and at least five seconds of prefix playback. The evidence window
 is 1.8 seconds at typical sample rates and grows with the analysis block interval
 at lower rates. Both gain gates are scheduled on the same audio clock. If native
 playback buffers, the controller discards earlier alignment evidence and waits
 for queued audio blocks to drain before comparing again. A pending switch is
 cancelled so the available prefix stays audible. The previous track's delayed
-tail drains before changing the next
-track's native delay. Post-seek analysis waits for queued pre-seek input blocks to drain, measured from
-the owned seek completing rather than only from its assignment.
+tail drains before changing the next track's native delay. Post-seek analysis
+waits for queued input to drain from the time the owned seek completes.
 While a seek is pending, the media position must match the requested target.
 The active bridge observes writes to its own media element so a newer seek
 cancels it without rewriting the user's position. When the element leaves
@@ -43,10 +42,12 @@ it completes. Cancelling an attempt cancels its gate schedule and restores nativ
 output. The native delay-to-analysis input edge is removed independently before
 releasing output, on both completion and cancellation. If the prefix runs out
 before alignment, the controller remembers how much played and waits for the
-incoming media and its seekable range. Replacing the media on the same element
-discards outstanding seeks for the old resource and keeps the heard position.
+incoming media and its seekable range. An emptied element retires outstanding
+seeks and waveform evidence. The next resource must have a distinct identity,
+or the clock of a reused resource must advance beyond the outgoing song's end.
+The heard position is retained while this happens.
 The controller waits for a recovery seek to complete for up to one second. If
-native playback is available but it cannot recover the heard position, it opens
+confirmed next-track playback is available but recovery cannot seek to the heard position, it opens
 the native output within one second of observing playable media. A startup delay
 can still leave a pause after the prefix ends.
 Disabling restores unity native gain and zero delay; the
