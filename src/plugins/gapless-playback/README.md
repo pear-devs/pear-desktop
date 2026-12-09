@@ -43,8 +43,10 @@ across same-element resource reloads until the player resumes. An unavailable
 seek falls back to native playback.
 An explicit seek during pause saves the requested position across a same-track
 reload. Playback that starts while the route is muted cannot consume that
-position. On resume the route opens at the saved point, with newer user seeks
-taking precedence. A different track drops the saved position.
+position. The initial load seek is kept separate from later native seeking.
+Once metadata is ready and the initial seek has settled, newer user seeks
+take precedence even before playback starts. On resume the route opens at
+the saved point. A different track drops the saved position.
 The previous track's delayed tail drains before changing the next track's
 native delay. Post-seek analysis
 waits for queued input to drain from the time the owned seek completes.

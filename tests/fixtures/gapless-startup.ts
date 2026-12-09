@@ -12,7 +12,9 @@ export async function checkDelayedNativeStartup(
     | 'batched rates'
     | 'batched pauses'
     | 'held reload'
-    | 'newer held seek',
+    | 'newer held seek'
+    | 'seek before playing'
+    | 'seek before playing without startup seek',
 ) {
   const { createGaplessPlayback } = await import(modules.controller);
   const { concat, frame, mediaHeader } = await import(modules['gapless-ump']);
@@ -28,9 +30,14 @@ export async function checkDelayedNativeStartup(
   queue.id = 'queue';
   document.body.append(queue);
   const model = { id: 'A', state: 1, loading: false };
+  const seekBeforePlaying =
+    variation === 'seek before playing' ||
+    variation === 'seek before playing without startup seek';
   const heldReload =
-    variation === 'held reload' || variation === 'newer held seek';
-  const nativeDuration = heldReload ? 123 : 12;
+    seekBeforePlaying ||
+    variation === 'held reload' ||
+    variation === 'newer held seek';
+  const nativeDuration = seekBeforePlaying ? 173 : heldReload ? 123 : 12;
   Object.assign(player, {
     getVideoData: () => ({ video_id: model.id }),
     getPlayerState: () => model.state,
@@ -157,14 +164,17 @@ export async function checkDelayedNativeStartup(
         constructor() {
           super();
           this.blocks = [];
-          this.port.onmessage = () => {
+          this.port.onmessage = ({ data }) => {
+            if (data === 'mark') {
+              this.port.postMessage(this.blocks.length);
+              return;
+            }
             const joined = new Float32Array(this.blocks.length * 128);
             this.blocks.forEach((block, i) => joined.set(block, i * 128));
-            this.port.postMessage({ pcm: joined, firstFrame: this.firstFrame }, [joined.buffer]);
+            this.port.postMessage(joined, [joined.buffer]);
           };
         }
         process(inputs) {
-          this.firstFrame ??= currentFrame;
           const channel = inputs[0][0];
           this.blocks.push(channel ? channel.slice() : new Float32Array(128));
           return true;
@@ -217,6 +227,7 @@ export async function checkDelayedNativeStartup(
     }
     const nativeBeforePause = video.currentTime;
     let selected: number | undefined;
+    let playingAfterReload = 0;
     if (heldReload) {
       const nativeSeek = Object.getOwnPropertyDescriptor(
         HTMLMediaElement.prototype,
@@ -224,19 +235,35 @@ export async function checkDelayedNativeStartup(
       )!.set!;
       model.state = 2;
       selected = 115;
-      const seekCompleted = new Promise<void>((resolve) =>
-        video.addEventListener('seeked', () => resolve(), { once: true }),
-      );
+      const nextEvent = (event: 'seeked' | 'loadedmetadata') =>
+        new Promise<void>((resolve) =>
+          video.addEventListener(event, () => resolve(), { once: true }),
+        );
+      const seekCompleted = nextEvent('seeked');
       nativeSeek.call(video, selected);
       await seekCompleted;
       video.load();
+      video.addEventListener('playing', () => playingAfterReload++);
+      const startupEvent =
+        variation === 'seek before playing without startup seek'
+          ? 'loadedmetadata'
+          : 'seeked';
+      const startupComplete = nextEvent(startupEvent);
       // The same source's native startup seek must not replace the user anchor.
-      nativeSeek.call(video, selected - 0.35);
-      await video.play();
-      await until(
-        () => !video.seeking && video.currentTime >= 115.18,
-        'Reload did not advance while paused',
-      );
+      if (startupEvent === 'seeked') nativeSeek.call(video, selected - 0.35);
+      if (seekBeforePlaying) {
+        await startupComplete;
+        const newestSeekComplete = nextEvent('seeked');
+        selected = 168;
+        nativeSeek.call(video, selected);
+        await newestSeekComplete;
+      } else {
+        await video.play();
+        await until(
+          () => !video.seeking && video.currentTime >= 115.18,
+          'Reload did not advance while paused',
+        );
+      }
       if (variation === 'newer held seek') {
         selected = 118.25;
         nativeSeek.call(video, selected);
@@ -272,17 +299,22 @@ export async function checkDelayedNativeStartup(
         'No rapid resume during seeked dispatch',
       );
     const silence = energy();
+    // Mark the captured PCM stream before asking the renderer to resume.
+    const resumeBlock = heldReload
+      ? await new Promise<number>((resolve) => {
+          capture.port.onmessage = ({ data }) => resolve(data);
+          capture.port.postMessage('mark');
+        })
+      : undefined;
     const beforeResume = video.currentTime;
-    const resumeAt = context.currentTime;
+    const playsBeforeResume = playingAfterReload;
+    const pausedBeforeResume = video.paused;
     model.state = 1;
     if (variation === 'faster' || variation === 'slower')
       video.playbackRate = 1;
     await (resumed ?? video.play());
     await wait(480);
-    const { pcm, firstFrame } = await new Promise<{
-      pcm: Float32Array;
-      firstFrame: number;
-    }>((resolve) => {
+    const pcm = await new Promise<Float32Array>((resolve) => {
       capture.port.onmessage = ({ data }) => resolve(data);
       capture.port.postMessage(null);
     });
@@ -308,12 +340,12 @@ export async function checkDelayedNativeStartup(
     if (first < 0 || silenceAt < first + 4 || audibleAgain < silenceAt + 3)
       throw Error('Missing the muted interval in the output PCM');
     const match = (start: number, end: number, near: number) => {
-      const result = matchWaveform(
-        samples,
-        Float32Array.from(pcm.slice(start * block, end * block)),
-        near,
-        context.sampleRate,
-      );
+      const probe = pcm.slice(start * block, end * block);
+      const result =
+        matchWaveform(samples, probe, near, context.sampleRate) ??
+        (seekBeforePlaying && near === selected
+          ? matchWaveform(samples, probe, 115, context.sampleRate)
+          : undefined);
       if (!result) throw Error('Unrecognized pause/resume output');
       return result.at;
     };
@@ -336,8 +368,10 @@ export async function checkDelayedNativeStartup(
       delayAfter: delay!.delayTime.value,
       selected,
       beforeResume,
-      firstAudioAt: (firstFrame + audibleAgain * block) / context.sampleRate,
-      resumeAt,
+      playsBeforeResume,
+      pausedBeforeResume,
+      firstAudibleBlock: audibleAgain,
+      resumeBlock,
     };
   }
   let resumeTimer: ReturnType<typeof setTimeout> | undefined;

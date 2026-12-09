@@ -663,6 +663,7 @@ for (const userSeek of [
   'while held',
   'reload while held',
   'newer seek after reload',
+  'native seek after replacement starts',
   'seek during restore',
   'different track after reload',
 ] as const) {
@@ -690,6 +691,7 @@ for (const userSeek of [
       if (
         userSeek === 'reload while held' ||
         userSeek === 'newer seek after reload' ||
+        userSeek === 'native seek after replacement starts' ||
         userSeek === 'seek during restore' ||
         userSeek === 'different track after reload'
       ) {
@@ -697,9 +699,12 @@ for (const userSeek of [
         harness.model.ready = 0;
         harness.video.dispatchEvent(new Event('emptied'));
         harness.model.ready = 1;
-        harness.video.dispatchEvent(new Event('seeked'));
+        if (userSeek !== 'native seek after replacement starts')
+          harness.video.dispatchEvent(new Event('seeked'));
         harness.model.ready = 4;
         harness.model.paused = false;
+        if (userSeek === 'native seek after replacement starts')
+          harness.model.currentSrc = 'fixture:b-replacement';
         if (userSeek === 'different track after reload') {
           harness.model.id = 'C';
           harness.model.currentSrc = 'fixture:c';
@@ -708,6 +713,12 @@ for (const userSeek of [
         harness.video.dispatchEvent(new Event('playing'));
         if (userSeek === 'newer seek after reload') {
           harness.video.currentTime = 165;
+          harness.finishSeek();
+        }
+        if (userSeek === 'native seek after replacement starts') {
+          harness.model.mediaTime = 165;
+          harness.model.seeking = true;
+          harness.video.dispatchEvent(new Event('seeking'));
           harness.finishSeek();
         }
         harness.model.clock += 0.185;
@@ -734,6 +745,7 @@ for (const userSeek of [
         : userSeek === 'different track after reload'
           ? 180.185
           : userSeek === 'newer seek after reload' ||
+              userSeek === 'native seek after replacement starts' ||
               userSeek === 'seek during restore'
             ? 165
             : 160,
@@ -741,6 +753,42 @@ for (const userSeek of [
     );
   });
 }
+
+test('resuming at metadata readiness waits for the reload to finish its initial seek', async () => {
+  await prepareSwitch();
+  const result = await page.evaluate(() => {
+    harness.model.clock += 0.3;
+    harness.nodes.find((node) => node.kind === 'buffer')!.finish();
+    harness.model.playerState = 2;
+    harness.video.currentTime = 160;
+    harness.finishSeek();
+    harness.model.ready = 0;
+    harness.model.mediaTime = 0;
+    harness.video.dispatchEvent(new Event('emptied'));
+    const writes = harness.model.seeks.length;
+    harness.model.ready = 1;
+    harness.model.playerState = 1;
+    harness.video.dispatchEvent(new Event('play'));
+    const beforeStartup = {
+      gate: harness.snapshot().gate,
+      writes: harness.model.seeks.length,
+    };
+    harness.model.seeking = true;
+    harness.model.mediaTime = 114.65;
+    harness.video.dispatchEvent(new Event('loadedmetadata'));
+    harness.video.dispatchEvent(new Event('seeking'));
+    harness.model.ready = 4;
+    harness.finishSeek();
+    harness.video.dispatchEvent(new Event('seeking'));
+    harness.model.clock += 0.01;
+    harness.finishSeek();
+    return { writes, beforeStartup, resumed: harness.snapshot() };
+  });
+  expect(result.beforeStartup).toEqual({ gate: 0, writes: result.writes });
+  expect(result.resumed.seeks).toHaveLength(result.writes + 1);
+  expect(result.resumed.mediaTime).toBe(160);
+  expect(result.resumed.gate).toBe(1);
+});
 
 test('a delegated media setter cannot release the next output after its watcher is retired', async () => {
   await prepareSwitch();
