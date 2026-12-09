@@ -372,6 +372,14 @@ test('real Opus prefixes bridge consecutive natural media ends through the origi
 
 for (const explicitPause of [false, true]) {
   test(`delayed native source startup preserves the audible prefix and honors player pause (${explicitPause})`, async () => {
+    const fixture = 'http://127.0.0.1/gapless-audio-fixture';
+    await page.route(fixture, (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        body: '<title>Gapless loading PCM fixture</title>',
+      }),
+    );
+    await page.goto(fixture);
     const result = await page.evaluate(
       async ({ modules, explicitPause }) => {
         const { checkDelayedNativeStartup } = await import(

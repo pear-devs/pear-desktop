@@ -152,7 +152,8 @@ The real media-source handoff fixture targets a 1.2-second native startup delay.
 It waits for audible bridge output while native playback is still paused before
 allowing startup. The explicit-pause case changes player intent during that
 loading period, even when the media element emits no additional pause event.
-The handoff case waits for audible native output after the transition.
+The handoff case records bridge PCM up to native startup to detect gaps during
+loading, then waits for audible native output after the transition.
 AudioWorklet measurements check the first audible PCM after held-position seeks,
 including a 225 ms delay in delivering `seeked` and a newer user seek during the
 correction. Separate reload cases cover native seek ordering, temporary track

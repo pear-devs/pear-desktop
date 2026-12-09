@@ -858,6 +858,10 @@ export async function checkDelayedNativeStartup(
   let resumeTimer: ReturnType<typeof setTimeout> | undefined;
   let loadStartedAt: number | undefined;
   try {
+    const loadingOutput =
+      !explicitPause && pauseMs == null && variation == null
+        ? await recordOutput()
+        : undefined;
     video.src = urls[0];
     await video.play();
     await context.resume();
@@ -873,8 +877,17 @@ export async function checkDelayedNativeStartup(
       loadStartedAt = performance.now();
     });
     await until(() => loadStartedAt != null, 'No native source replacement');
+    const nativeStartAt = loadStartedAt! + 1200;
     // Discard the preceding track's samples from the analyser window.
     const freshBridgeAudioAt = context.currentTime + analyserWindow;
+    let loadingStartBlock: number | undefined;
+    if (loadingOutput) {
+      await until(
+        () => context.currentTime >= freshBridgeAudioAt,
+        'No fresh audio window during native loading',
+      );
+      loadingStartBlock = await loadingOutput.mark();
+    }
     let bridgeEnergy = 0;
     await until(
       () =>
@@ -886,6 +899,32 @@ export async function checkDelayedNativeStartup(
     );
     const nativePausedDuringLoading = video.paused;
     const bridgeActiveDuringLoading = controller.status().active;
+    if (loadingOutput && loadingStartBlock != null) {
+      // Keep native playback blocked for the simulated load while the render
+      // thread records bridge PCM, including gaps between page observations.
+      await wait(Math.max(0, nativeStartAt - performance.now()));
+      const pcm = await loadingOutput.read();
+      const block = 128;
+      let heardBridge = false;
+      let silentBlocks = 0;
+      for (
+        let offset = loadingStartBlock * block;
+        offset + block <= pcm.length;
+        offset += block
+      ) {
+        if (
+          pcm
+            .subarray(offset, offset + block)
+            .some((sample) => Math.abs(sample) > 1e-4)
+        ) {
+          heardBridge = true;
+          silentBlocks = 0;
+        } else if (heardBridge && ++silentBlocks >= 3) {
+          throw Error('Bridge PCM went silent during native loading');
+        }
+      }
+      if (!heardBridge) throw Error('No bridge PCM recorded during loading');
+    }
     // Sample the loading state before allowing the simulated native startup,
     // even when the renderer runs the observation later than intended.
     resumeTimer = setTimeout(
@@ -898,7 +937,7 @@ export async function checkDelayedNativeStartup(
             })
             .catch(console.error);
       },
-      Math.max(0, 1200 - (performance.now() - loadStartedAt!)),
+      Math.max(0, nativeStartAt - performance.now()),
     );
     const logicalPause =
       variation === 'player pause before native pause' ||
