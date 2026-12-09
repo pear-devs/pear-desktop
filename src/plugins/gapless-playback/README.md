@@ -46,11 +46,12 @@ incoming media and its seekable range. Media resource changes retire outstanding
 seeks and waveform evidence. The controller requires matches across a short
 span of the next-song prefix before it issues an automatic seek. A recovery seek
 starts just before the heard position so that fresh native audio can confirm the
-destination while the output stays muted. Failed verification restores the
-previous native position when that position remains seekable. The controller
+destination while the output stays muted. A failed or cancelled transition
+restores the position before its first automatic seek when that position remains
+seekable on the same resource. A new user seek takes precedence. The controller
 returns to ordinary playback if the playable source cannot be verified or the
-position cannot be recovered within the bounded wait. A startup delay can still
-leave a pause after the prefix ends.
+position cannot be recovered within the bounded wait. The fallback may contain a
+pause after the prefix ends, including its verification preroll.
 Disabling restores unity native gain and zero delay; the
 transparent per-source routing remains until the requested restart.
 

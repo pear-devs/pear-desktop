@@ -468,7 +468,9 @@ test('a short shared opening cannot authorize recovery on an unrelated source', 
     harness.next();
     harness.model.clock = 12;
     harness.nodes.find((node) => node.kind === 'buffer')!.finish();
-    harness.feedIdentity('shared-opening');
+    // Six genuine matches meet the count threshold while their time span is
+    // still too short to prove the resource.
+    harness.feedIdentity('shared-opening', 14, 6);
     return harness.snapshot();
   });
   expect(result.seeks).toEqual([]);
@@ -486,21 +488,80 @@ test('brief inconclusive windows do not erase advancing source evidence', async 
   expect(await page.evaluate('harness.model.seeks.length')).toBe(1);
 });
 
-test('recovery restores the old position when the destination audio contradicts the prefix', async () => {
+for (const wrong of [true, 'late mismatch'] as const) {
+  test(`recovery restores the old position when the destination contradicts the prefix (${wrong})`, async () => {
+    await setup();
+    const result = await page.evaluate((wrong) => {
+      harness.end();
+      harness.next();
+      harness.model.clock = 12;
+      harness.nodes.find((node) => node.kind === 'buffer')!.finish();
+      harness.feedIdentity();
+      harness.finishRecovery(wrong);
+      return harness.snapshot();
+    }, wrong);
+    expect(result.seeks).toHaveLength(2);
+    expect(result.seeks[0]).toBe(111.2);
+    expect(result.mediaTime).toBeLessThan(101);
+    expect(result.status.reason).toBe('native position unverified');
+  });
+}
+
+for (const action of ['pause', 'speed', 'disable', 'timeout'] as const) {
+  test(`cancelling a provisional recovery restores its original position (${action})`, async () => {
+    await setup();
+    const original = await page.evaluate(() => {
+      harness.end();
+      harness.next();
+      harness.model.clock = 12;
+      harness.nodes.find((node) => node.kind === 'buffer')!.finish();
+      harness.feedIdentity();
+      harness.finishSeek();
+      return 100 + 12 * (2048 / harness.context.sampleRate);
+    });
+    await page.evaluate((action) => {
+      if (action === 'pause') harness.pause();
+      else if (action === 'speed') {
+        harness.video.playbackRate = 1.25;
+        harness.video.dispatchEvent(new Event('ratechange'));
+      } else if (action === 'disable') harness.controller.stop();
+      else {
+        const now = performance.now.bind(performance);
+        Object.defineProperty(performance, 'now', {
+          value: () => now() + 151000,
+        });
+      }
+    }, action);
+    await expect
+      .poll(() => page.evaluate('harness.controller.status().active'))
+      .toBe(false);
+    const result = await page.evaluate(() => harness.snapshot());
+    expect(result.gate).toBe(1);
+    expect(result.seeks).toHaveLength(2);
+    expect(result.seeks[0]).toBe(111.2);
+    expect(result.mediaTime).toBeCloseTo(original, 5);
+  });
+}
+
+test('a failed alignment returns to the position before the first automatic seek', async () => {
   await setup();
-  const result = await page.evaluate(() => {
+  const original = await page.evaluate(() => {
     harness.end();
     harness.next();
+    harness.model.clock = 5.7;
+    harness.feedIdentity();
+    harness.finishSeek();
+    harness.feedIdentity('other');
     harness.model.clock = 12;
     harness.nodes.find((node) => node.kind === 'buffer')!.finish();
-    harness.feedIdentity();
-    harness.finishRecovery(true);
-    return harness.snapshot();
+    return 100 + 12 * (2048 / harness.context.sampleRate);
   });
-  expect(result.seeks).toHaveLength(2);
-  expect(result.seeks[0]).toBe(111.2);
-  expect(result.mediaTime).toBeLessThan(101);
-  expect(result.status.reason).toBe('native position unverified');
+  await expect
+    .poll(() => page.evaluate('harness.snapshot().gate'), { timeout: 2500 })
+    .toBe(1);
+  const state = await page.evaluate(() => harness.snapshot());
+  expect(state.seeks).toHaveLength(2);
+  expect(state.mediaTime).toBeCloseTo(original, 5);
 });
 
 test('unverified native audio already at the heard boundary is not muted for another second', async () => {

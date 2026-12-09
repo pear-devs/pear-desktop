@@ -69,7 +69,7 @@ interface NativeResource {
 interface PrefixRecovery {
   heard: number;
   playableDeadline?: number;
-  probe?: { original: number; deadline: number; verified: boolean };
+  probe?: { deadline: number; verifiedAt?: number };
 }
 interface SourceEvidence {
   firstAt: number;
@@ -350,6 +350,9 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     const parts = new Map<number, Uint8Array<ArrayBuffer>>();
     let seekAt: number | undefined;
     let pendingSeek: PendingSeek | undefined;
+    let nativeSeekOrigin:
+      | { resource: NativeResource; position: number }
+      | undefined;
     let mediaTimeWatch: ReturnType<typeof watchMediaTime>;
     let seekDone = false,
       terminal = false;
@@ -869,6 +872,11 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         sawSeeking: false,
       };
       try {
+        if (nativeResource)
+          nativeSeekOrigin ??= {
+            resource: nativeResource,
+            position: video.currentTime,
+          };
         watchNativeSeek();
         if (mediaTimeWatch?.isWatching()) mediaTimeWatch.write(mediaTarget);
         else video.currentTime = mediaTarget;
@@ -918,17 +926,26 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       if (near < 0.1) return;
       const nativeProbe = sample(inputBuffer.getChannelData(1));
       if (recovery?.probe) {
-        if (seekDone && !recovery.probe.verified) {
+        // Stop evaluating before the input block straddles the end of the
+        // cached waveform, but require fresh evidence at that boundary.
+        if (
+          seekDone &&
+          p.getCurrentTime() <= recovery.heard - analysisInterval
+        ) {
+          const previousEvidence = sourceEvidence;
           const result = measureNativeAudio(nativeProbe, playbackTime, 0);
           if (result === 'mismatch') {
-            abandonRecoveryProbe(recovery.probe.original);
+            stop('native position unverified');
             return;
           }
-          recovery.probe.verified = Boolean(
+          if (
             sourceEvidence &&
+            sourceEvidence !== previousEvidence &&
             sourceEvidence.count >= 3 &&
-            sourceEvidence.at / sampleRate >= recovery.heard - 0.6,
-          );
+            sourceEvidence.at / sampleRate >= recovery.heard - 0.3
+          ) {
+            recovery.probe.verifiedAt = ctx.currentTime;
+          }
         }
         recoverPosition();
         return;
@@ -953,6 +970,17 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       if (recovery || startAlignmentSeek(near)) return;
       const a = match(sample(inputBuffer.getChannelData(0)), near);
       const b = match(nativeProbe, near);
+      if (
+        !b &&
+        measureNativeAudio(
+          nativeProbe,
+          playbackTime,
+          output.delay.delayTime.value,
+        ) === 'mismatch'
+      ) {
+        nativeConfirmed = false;
+        invalidateAlignment();
+      }
       if (!a || !b) return;
       const delta = (b.at - a.at) / sampleRate;
       if (Math.abs(delta) < 0.0015) {
@@ -1176,6 +1204,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     function invalidateAlignment() {
       analysisReady = false;
       sourceEvidence = undefined;
+      if (recovery?.probe) recovery.probe.verifiedAt = undefined;
       alignedWindows.length = 0;
       lastAlignedBlock = undefined;
       if (monitor) drainOnResume = true;
@@ -1192,6 +1221,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     function retireNativeOperations() {
       nativeConfirmed = false;
       pendingSeek = undefined;
+      nativeSeekOrigin = undefined;
       seekAt = undefined;
       seekDone = false;
       corrections = 0;
@@ -1259,14 +1289,21 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         return;
       }
       if (recovery.probe) {
+        const position = p.getCurrentTime();
         if (
-          recovery.probe.verified &&
           nativeReady() &&
-          p.getCurrentTime() >= recovery.heard
-        )
+          position >= recovery.heard &&
+          recovery.probe.verifiedAt != null &&
+          ctx.currentTime - recovery.probe.verifiedAt <=
+            Math.max(0.18, 3 * analysisInterval)
+        ) {
           stop('native position fallback');
-        else if (time() >= recovery.probe.deadline)
-          abandonRecoveryProbe(recovery.probe.original);
+        } else if (
+          time() >= recovery.probe.deadline ||
+          (nativeReady() && position > recovery.heard + analysisInterval)
+        ) {
+          stop('native position unverified');
+        }
         return;
       }
       // The native player may still be buffering, or finishing an earlier
@@ -1281,7 +1318,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         return;
       }
       const { heard } = recovery;
-      if (Math.abs(nativeTime - heard) <= analysisInterval) {
+      if (
+        !nativeSeekOrigin &&
+        Math.abs(nativeTime - heard) <= analysisInterval
+      ) {
         if (nativeReady()) stop('native position fallback');
         return;
       }
@@ -1298,9 +1338,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         seekDone = false;
         sourceEvidence = undefined;
         recovery.probe = {
-          original: video.currentTime,
           deadline: time() + recoveryTimeoutMs + Math.ceil(lead * 1000),
-          verified: false,
         };
         if (!seekNative(target)) return;
         add('fallback-seek', { heardSeconds: heard });
@@ -1311,25 +1349,37 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       releasePlayableNative(recovery, nativeTime >= heard);
     }
 
-    function abandonRecoveryProbe(original: number) {
-      if (shouldStopForPause()) {
-        stop('paused');
+    function restoreNativePosition(reason: string) {
+      const origin = nativeSeekOrigin;
+      if (
+        !origin ||
+        handoffCompleted ||
+        reason === 'native position fallback' ||
+        reason === 'external seek' ||
+        !sameNativeResource(origin.resource, readNativeResource()) ||
+        p.querySelector('video') !== video ||
+        label(p.getVideoData()?.video_id) !== 'next' ||
+        (video.seeking && !ownsSeek())
+      )
         return;
-      }
-      // The previous position belongs to this resource. Resource retirement
-      // drops the probe, and an external seek cancels the controller first.
+
+      // Repair all uncommitted seeks in this resource, including the initial
+      // alignment seek if a common intro had led us to the wrong position.
       try {
         const ranges = video.seekable;
         for (let i = 0; i < ranges.length; i++) {
-          if (original < ranges.start(i) || original > ranges.end(i)) continue;
-          if (mediaTimeWatch?.isWatching()) mediaTimeWatch.write(original);
-          else video.currentTime = original;
+          if (
+            origin.position < ranges.start(i) ||
+            origin.position > ranges.end(i)
+          )
+            continue;
+          if (mediaTimeWatch?.isWatching())
+            mediaTimeWatch.write(origin.position);
+          else video.currentTime = origin.position;
           break;
         }
       } catch {
         // The resource may no longer accept the previous position.
-      } finally {
-        stop('native position unverified');
       }
     }
 
@@ -1428,6 +1478,8 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     function stop(reason: string) {
       if (terminal) return;
       terminal = true;
+      restoreNativePosition(reason);
+      nativeSeekOrigin = undefined;
       pendingSeek = undefined;
       mediaTimeWatch?.restore();
       if (!handoffCompleted) {

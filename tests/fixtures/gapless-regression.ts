@@ -265,6 +265,7 @@ export async function regressionHarness(
     feedIdentity(
       which: 'matches' | 'other' | 'ambiguous' | 'shared-opening' = 'matches',
       count = Math.ceil(0.52 / interval) + 1,
+      sharedBlocks = 3,
     ) {
       const silence = new Float32Array(2048);
       emitBlock(silence, silence, model.clock);
@@ -283,7 +284,7 @@ export async function regressionHarness(
         const delay = nodes.find((node) => node.kind === 'delay')!.delayTime
           .value;
         const native =
-          which === 'other' || (which === 'shared-opening' && i >= 3)
+          which === 'other' || (which === 'shared-opening' && i >= sharedBlocks)
             ? block(Math.max(0, songTime - delay) + 4)
             : which === 'ambiguous' && i % 3 === 2
               ? silence
@@ -291,7 +292,7 @@ export async function regressionHarness(
         emitBlock(silence, native, model.clock);
       }
     },
-    finishRecovery(wrongAudio = false) {
+    finishRecovery(wrongAudio: boolean | 'late mismatch' = false) {
       model.seeking = false;
       video.dispatchEvent(new Event('seeked'));
       const advance = (seconds: number) => {
@@ -306,8 +307,10 @@ export async function regressionHarness(
         i++
       ) {
         const expected = model.playerTime ?? model.mediaTime - 100;
+        const wrong =
+          wrongAudio === true || (wrongAudio === 'late mismatch' && i >= 7);
         const native = block(
-          wrongAudio ? expected - 4 : Math.max(0, expected - 0.04),
+          wrong ? expected - 4 : Math.max(0, expected - 0.04),
         );
         emitBlock(new Float32Array(native.length), native, model.clock);
         if (controller.status().active) advance(interval);
