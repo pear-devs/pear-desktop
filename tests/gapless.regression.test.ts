@@ -771,6 +771,9 @@ test('resuming at metadata readiness waits for the reload to finish its initial 
     harness.model.ready = 0;
     harness.model.mediaTime = 0;
     harness.video.dispatchEvent(new Event('emptied'));
+    // Chromium exposes the requested default while there is still no metadata.
+    harness.model.mediaTime = 114.65;
+    harness.timedEvent('loadstart', 0);
     const writes = harness.model.seeks.length;
     harness.model.ready = 1;
     harness.model.playerState = 1;

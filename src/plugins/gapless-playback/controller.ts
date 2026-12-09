@@ -77,7 +77,9 @@ interface NativePause {
 interface HeldNativePosition {
   position?: number;
   reloading: boolean;
-  startupPosition?: number;
+  startupRequest?: number;
+  startupReplaced?: boolean;
+  restartPosition?: number;
   resumeDeadline?: number;
 }
 interface NativePosition {
@@ -138,6 +140,38 @@ function readNativeResource(video: HTMLVideoElement): NativeResource {
 
 function sameNativeResource(a: NativeResource, b: NativeResource) {
   return a.url === b.url && a.provider === b.provider;
+}
+
+function fragmentStart(url: string) {
+  const hash = url.indexOf('#');
+  if (hash === -1) return 0;
+  const time = new URLSearchParams(url.slice(hash + 1)).get('t');
+  const start = time?.replace(/^npt:/, '').split(',')[0];
+  if (!start || !/^(?:\d+:){0,2}\d+(?:\.\d+)?$/.test(start)) return 0;
+  return start.split(':').reduce((seconds, part) => {
+    const shifted = seconds * 60;
+    return shifted + Number(part);
+  }, 0);
+}
+
+function seekableStartupPosition(video: HTMLVideoElement, requested: number) {
+  const position = Number.isFinite(video.duration)
+    ? Math.min(requested, video.duration)
+    : requested;
+  const ranges = video.seekable;
+  let closest = position;
+  let distance = Infinity;
+  for (let i = 0; i < ranges.length; i++) {
+    const candidate = Math.max(
+      ranges.start(i),
+      Math.min(position, ranges.end(i)),
+    );
+    const offset = Math.abs(candidate - position);
+    if (offset >= distance) continue;
+    closest = candidate;
+    distance = offset;
+  }
+  return closest;
 }
 
 function sampleNativePosition(
@@ -299,7 +333,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       'seeking',
       'seeked',
       'emptied',
-      'durationchange',
+      'loadstart',
       'loadedmetadata',
       'pause',
       'play',
@@ -500,7 +534,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       // Once held, only the player's resume may release the mute. A replacement
       // resource can be paused at loadedmetadata and then start playing again.
       if (retained.heldPosition) {
-        if (requested != null) retained.heldPosition.position = requested;
+        if (requested != null) {
+          retained.heldPosition.position = requested;
+          retained.heldPosition.restartPosition = undefined;
+        }
         if (reloading) retained.heldPosition.reloading = true;
         return;
       }
@@ -520,37 +557,70 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       event?: Event,
     ) {
       const resource = readNativeResource(video);
-      const empty = event?.type === 'emptied' || video.readyState === 0;
+      const empty =
+        event?.type === 'emptied' ||
+        event?.type === 'loadstart' ||
+        video.readyState === 0;
       if (empty || !sameNativeResource(retainedOutput.resource, resource)) {
-        if (event?.type === 'emptied' || !held.reloading)
-          held.startupPosition = undefined;
-        if (event?.isTrusted && video.readyState === 0 && video.currentTime > 0)
-          held.startupPosition = video.currentTime;
+        if (event?.type === 'emptied' || !held.reloading) {
+          held.startupRequest = undefined;
+          held.startupReplaced = undefined;
+          held.restartPosition = undefined;
+        }
+        if (event?.isTrusted && video.readyState === 0)
+          held.startupRequest = video.currentTime;
         held.reloading = true;
         retainedOutput.resource = resource;
       }
-      // Chromium exposes the decoder's starting position at durationchange,
-      // before loadedmetadata or seeking handlers can request another position.
-      if (
-        held.reloading &&
-        video.readyState > 0 &&
-        (event?.type === 'durationchange' || event?.type === 'loadedmetadata')
-      )
-        held.startupPosition ??= video.currentTime;
 
       const id = p.getVideoData?.()?.video_id;
+      const paused = playerPaused(p, video);
+      const position = video.currentTime;
+      // Derive the startup target from the unloaded resource. A metadata
+      // listener can already have changed currentTime by the time we run.
       const replacedStartup =
         held.reloading &&
-        held.startupPosition != null &&
-        !atSeekTarget(video.currentTime, held.startupPosition);
+        (event?.type === 'seeking' || event?.type === 'seeked') &&
+        !atSeekTarget(
+          position,
+          seekableStartupPosition(
+            video,
+            held.startupRequest || fragmentStart(resource.url),
+          ),
+        );
+      const newerSeek = held.startupReplaced || replacedStartup;
+      const automaticRestart =
+        !paused &&
+        held.restartPosition != null &&
+        atSeekTarget(position, held.restartPosition);
       if (id && id !== target) held.position = undefined;
       else if (
-        (event?.type === 'seeking' &&
+        !automaticRestart &&
+        ((event?.type === 'seeking' &&
           video.seeking &&
-          (!held.reloading || replacedStartup)) ||
-        (event?.type === 'seeked' && video.paused && replacedStartup)
+          (!held.reloading || newerSeek)) ||
+          (event?.type === 'seeked' &&
+            video.paused &&
+            newerSeek &&
+            held.reloading))
+      ) {
+        held.position = position;
+        if (held.reloading) held.startupReplaced = true;
+        held.restartPosition = undefined;
+      }
+      // play() from a decoder-clamped end performs a native seek to the
+      // beginning. That seek is still part of startup, not a new selection.
+      if (
+        held.reloading &&
+        !newerSeek &&
+        event?.type === 'seeked' &&
+        paused &&
+        Number.isFinite(video.duration) &&
+        atSeekTarget(position, video.duration)
       )
-        held.position = video.currentTime;
+        held.restartPosition = video.seekable.length
+          ? video.seekable.start(0)
+          : 0;
 
       // The decoder's initial seek can finish while the media is still paused.
       // The first playing event can also be our first sight of the new URL.
@@ -562,7 +632,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       )
         held.reloading = false;
 
-      if (playerPaused(p, video)) {
+      if (paused) {
         held.resumeDeadline = undefined;
         return;
       }

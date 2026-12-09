@@ -17,6 +17,9 @@ export async function checkDelayedNativeStartup(
     | 'seek before playing without startup seek'
     | 'seek during startup'
     | 'seek without track id'
+    | 'return to startup position'
+    | 'seek before startup position is observed'
+    | 'clamped startup position'
     | 'fragment startup',
 ) {
   const { createGaplessPlayback } = await import(modules.controller);
@@ -37,7 +40,10 @@ export async function checkDelayedNativeStartup(
     variation === 'seek before playing' ||
     variation === 'seek before playing without startup seek' ||
     variation === 'seek during startup' ||
-    variation === 'seek without track id';
+    variation === 'seek without track id' ||
+    variation === 'return to startup position' ||
+    variation === 'seek before startup position is observed' ||
+    variation === 'clamped startup position';
   const heldReload =
     seekBeforePlaying ||
     variation === 'held reload' ||
@@ -257,23 +263,59 @@ export async function checkDelayedNativeStartup(
           : 'seeked';
       const startupComplete = nextEvent(startupEvent);
       // The same source's native startup seek must not replace the user anchor.
-      if (startupEvent === 'seeked' && variation !== 'fragment startup')
-        nativeSeek.call(video, selected - 0.35);
+      if (
+        startupEvent === 'seeked' &&
+        variation !== 'fragment startup' &&
+        variation !== 'seek before startup position is observed'
+      )
+        nativeSeek.call(
+          video,
+          variation === 'clamped startup position' ? 200 : selected - 0.35,
+        );
       if (seekBeforePlaying) {
-        if (variation === 'seek during startup') {
+        if (
+          variation === 'seek during startup' ||
+          variation === 'return to startup position'
+        ) {
           video.addEventListener(
             'seeking',
-            () => {
+            (startupNotification) => {
               if (!video.seeking || Math.abs(video.currentTime - 114.65) > 0.01)
                 return;
+              selected = 168;
+              nativeSeek.call(video, selected);
+              if (variation === 'return to startup position') {
+                video.addEventListener(
+                  'seeking',
+                  function returnToStart(event) {
+                    if (event === startupNotification) return;
+                    video.removeEventListener('seeking', returnToStart);
+                    selected = 114.65;
+                    nativeSeek.call(video, selected);
+                  },
+                );
+              }
+            },
+            { capture: true, once: true },
+          );
+          await startupComplete;
+          if (
+            selected !==
+            (variation === 'return to startup position' ? 114.65 : 168)
+          )
+            throw Error('The user seek did not overlap the startup seek');
+        } else if (variation === 'seek before startup position is observed') {
+          video.addEventListener(
+            'durationchange',
+            () => {
               selected = 168;
               nativeSeek.call(video, selected);
             },
             { capture: true, once: true },
           );
           await startupComplete;
-          if (selected !== 168)
-            throw Error('The user seek did not overlap the startup seek');
+        } else if (variation === 'clamped startup position') {
+          await startupComplete;
         } else {
           await startupComplete;
           const newestSeekComplete = nextEvent('seeked');
@@ -373,7 +415,16 @@ export async function checkDelayedNativeStartup(
       const result =
         matchWaveform(samples, probe, near, context.sampleRate) ??
         (seekBeforePlaying && near === selected
-          ? matchWaveform(samples, probe, 115, context.sampleRate)
+          ? matchWaveform(
+              samples,
+              probe,
+              variation === 'return to startup position'
+                ? 168
+                : variation === 'clamped startup position'
+                  ? 0
+                  : 115,
+              context.sampleRate,
+            )
           : undefined);
       if (!result) throw Error('Unrecognized pause/resume output');
       return result.at;
