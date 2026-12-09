@@ -28,11 +28,13 @@ and keeps the aligned delay for that media resource. A seek or resource reload
 releases the delay, including a same-track restart that emits only `emptied`.
 An explicit pause mutes queued audio immediately and retires the delay. On the
 same seekable resource, a corrective native seek preserves the last audible
-position for resume. The playback-rate history and the media event timestamps
+position for resume. Playback-rate assignments and media activity are tracked
+separately so delayed callbacks cannot erase intervening changes. Event timestamps
 determine how much audio is still queued, including when a pause event arrives
 after some of the delay has already played. The output is ready for native PCM
 as soon as the corrective seek is underway, even if the completion callback
-arrives later. A manual seek or an observed position discontinuity releases the
+arrives later. A new pause while that seek is pending closes the gate again.
+A manual seek or an observed position discontinuity releases the
 route. An unavailable seek falls back to native playback.
 The previous track's delayed tail drains before changing the next track's
 native delay. Post-seek analysis

@@ -4,7 +4,13 @@ export async function checkDelayedNativeStartup(
   modules: Record<string, string>,
   explicitPause: boolean,
   pauseMs?: number,
-  variation?: 'faster' | 'slower' | 'late pause' | 'rapid resume',
+  variation?:
+    | 'faster'
+    | 'slower'
+    | 'late pause'
+    | 'rapid resume'
+    | 'batched rates'
+    | 'batched pauses',
 ) {
   const { createGaplessPlayback } = await import(modules.controller);
   const { concat, frame, mediaHeader } = await import(modules['gapless-ump']);
@@ -203,6 +209,18 @@ export async function checkDelayedNativeStartup(
     const nativeBeforePause = video.currentTime;
     if (variation === 'faster') video.playbackRate = 2;
     if (variation === 'slower') video.playbackRate = 0.5;
+    if (variation === 'batched rates') {
+      video.playbackRate = 2;
+      blockMainThread(115);
+      video.playbackRate = 1;
+    }
+    if (variation === 'batched pauses') {
+      model.state = 3;
+      video.pause();
+      blockMainThread(115);
+      void video.play().catch(() => {});
+      blockMainThread(65);
+    }
     model.state = 2;
     video.pause();
     if (variation === 'late pause') blockMainThread(360);

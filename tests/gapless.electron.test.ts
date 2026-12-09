@@ -414,6 +414,8 @@ for (const { pauseMs, variation } of [
   { pauseMs: 600, variation: undefined },
   { pauseMs: 100, variation: 'faster' },
   { pauseMs: 100, variation: 'slower' },
+  { pauseMs: 100, variation: 'batched rates' },
+  { pauseMs: 150, variation: 'batched pauses' },
   { pauseMs: 600, variation: 'late pause' },
   { pauseMs: 80, variation: 'rapid resume' },
 ] as const) {

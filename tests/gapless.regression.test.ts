@@ -657,6 +657,38 @@ for (const state of [
   });
 }
 
+test('a logical re-pause mutes the route during a pending correction', async () => {
+  await prepareSwitch();
+  const result = await page.evaluate(() => {
+    harness.model.clock += 0.3;
+    harness.nodes.find((node) => node.kind === 'buffer')!.finish();
+    const before = harness.snapshot();
+    harness.model.playerState = 2;
+    harness.video.dispatchEvent(new Event('pause'));
+    harness.model.playerState = 1;
+    harness.video.dispatchEvent(new Event('play'));
+    harness.video.dispatchEvent(new Event('seeking'));
+    harness.model.clock += 0.01;
+    const armed = harness.snapshot();
+    harness.model.playerState = 2;
+    harness.video.dispatchEvent(new Event('pause'));
+    const paused = harness.snapshot();
+    harness.finishSeek();
+    const completed = harness.snapshot();
+    harness.model.playerState = 1;
+    harness.video.dispatchEvent(new Event('play'));
+    return { before, armed, paused, completed, resumed: harness.snapshot() };
+  });
+  expect(result.armed.gate).toBe(1);
+  expect(result.paused.gate).toBe(0);
+  expect(result.completed.gate).toBe(0);
+  expect(result.resumed.gate).toBe(1);
+  expect(result.resumed.mediaTime).toBeCloseTo(
+    result.before.mediaTime - 0.2,
+    6,
+  );
+});
+
 for (const completion of ['seeked', 'timeout'])
   test(`failed alignment reconciles the cumulative media position before native fallback (${completion})`, async () => {
     await setup();
