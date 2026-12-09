@@ -3,6 +3,7 @@
 export async function regressionHarness(
   modules: Record<string, string>,
   order = ['A', 'B', 'C'],
+  audioSampleRate = 48000,
 ) {
   const { createGaplessPlayback } = await import(modules.controller);
   const { concat, frame, mediaHeader } = await import(modules['gapless-ump']);
@@ -12,6 +13,8 @@ export async function regressionHarness(
     paused: false,
     playerState: undefined as number | undefined,
     ready: 4,
+    seekableEnd: 300,
+    seekableReads: 0,
     seeking: false,
     mediaTime: 100,
     playerTime: undefined as number | undefined,
@@ -31,6 +34,17 @@ export async function regressionHarness(
   Object.defineProperties(video, {
     paused: { configurable: true, get: () => model.paused },
     readyState: { configurable: true, get: () => model.ready },
+    seekable: {
+      configurable: true,
+      get: () => {
+        model.seekableReads++;
+        return {
+          length: model.seekableEnd > 0 ? 1 : 0,
+          start: () => 0,
+          end: () => model.seekableEnd,
+        };
+      },
+    },
     seeking: { configurable: true, get: () => model.seeking },
     currentTime: {
       configurable: true,
@@ -89,6 +103,7 @@ export async function regressionHarness(
     inputBuffer: { getChannelData(channel: number): Float32Array };
   };
   class Node {
+    connections: Node[] = [];
     gain = new Param();
     delayTime = new Param();
     playbackRate = new Param();
@@ -101,6 +116,7 @@ export async function regressionHarness(
       this.delayTime.value = 0;
     }
     connect(target: Node) {
+      this.connections.push(target);
       return target;
     }
     disconnect() {}
@@ -121,7 +137,7 @@ export async function regressionHarness(
     nodes.push(result);
     return result;
   };
-  const samples = new Float32Array(12 * 6000);
+  const samples = new Float32Array(12 * audioSampleRate);
   let seed = 23;
   for (let i = 0; i < samples.length; i++) {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -132,7 +148,7 @@ export async function regressionHarness(
     get currentTime() {
       return model.clock;
     },
-    sampleRate: 6000,
+    sampleRate: audioSampleRate,
     destination: node('destination'),
     resume: async () => {},
     close: async () => {
@@ -146,7 +162,7 @@ export async function regressionHarness(
     createBufferSource: () => node('buffer'),
     decodeAudioData: async () => ({
       duration: 12,
-      sampleRate: 6000,
+      sampleRate: audioSampleRate,
       getChannelData: () => samples,
     }),
   };
@@ -210,13 +226,16 @@ export async function regressionHarness(
     feedMatches(nativeOffset: number | null = 0, count = 24) {
       const monitor = nodes.find((n) => n.kind === 'processor');
       if (!monitor?.onaudioprocess) throw new Error('No monitor');
-      const at = Math.round((model.clock - 0.2) * 6000);
-      const probe = samples.slice(at, at + 256);
-      const nativeAt = at + Math.round((nativeOffset ?? 0) * 6000);
+      const stride = Math.max(1, Math.round(audioSampleRate / 6000));
+      const toFrame = (seconds: number) =>
+        Math.round((seconds * audioSampleRate) / stride) * stride;
+      const at = toFrame(model.clock - 0.2);
+      const probe = samples.slice(at, at + 2048);
+      const nativeAt = at + toFrame(nativeOffset ?? 0);
       const native =
         nativeOffset === null
           ? new Float32Array(probe.length)
-          : samples.slice(nativeAt, nativeAt + 256);
+          : samples.slice(nativeAt, nativeAt + 2048);
       for (let i = 0; i < count; i++)
         monitor.onaudioprocess({
           inputBuffer: {
@@ -232,6 +251,8 @@ export async function regressionHarness(
           .filter((n) => n.kind === 'buffer')
           .map((n) => ({ started: n.started, stopped: n.stopped })),
         gate: nodes.find((n) => n.kind === 'gain')!.gain.value,
+        prefixGate: nodes.find((n) => n.kind === 'buffer')?.connections[0]?.gain
+          .value,
         delay: nodes.find((n) => n.kind === 'delay')!.delayTime.value,
         closes: model.closes,
         mediaTime: model.mediaTime,

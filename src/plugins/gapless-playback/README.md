@@ -16,10 +16,12 @@ prefix and native audio share downstream audio-plugin connections. Global
 `AudioContext` prototypes are not replaced. No capture stream or second playback
 context is created, and the application's context is never closed by cleanup.
 
-Handoff requires 24 unambiguous matching analysis windows within 1.8 seconds,
-an offset below 1.5 ms, and at
-least five seconds of prefix playback. Both gain gates are scheduled on the same
-audio clock. The previous track's delayed tail drains before changing the next
+Handoff requires 24 recent, unambiguous matching analysis windows, an offset
+below 1.5 ms, and at least five seconds of prefix playback. The evidence window
+is 1.8 seconds at typical sample rates and grows with the analysis block interval
+at lower rates. Both gain gates are scheduled on the same audio clock. If native
+playback buffers during a scheduled switch, the prefix stays open and alignment
+starts again. The previous track's delayed tail drains before changing the next
 track's native delay. Post-seek analysis waits for queued pre-seek input blocks to drain, measured from
 the owned seek completing rather than only from its assignment.
 While a seek is pending, the media position must match the requested target.
@@ -36,10 +38,11 @@ Temporary sources, analysis nodes and network observers are
 released after handoff. A scheduled switch is counted as successful only after
 it completes. Cancelling an attempt cancels its gate schedule and restores native
 output. The native delay-to-analysis input edge is removed independently before
-releasing output, on both completion and cancellation. If an exhausted prefix
-cannot be aligned, the controller reconciles the
-native per-song position to the heard prefix before unmuting, waiting for seek
-completion or a one-second timeout. This fallback may leave a loading pause.
+releasing output, on both completion and cancellation. If the prefix runs out
+before alignment, the controller remembers how much played and waits for the
+native seekable range and any alignment seek to finish. It then reconciles the
+native per-song position before unmuting, with a one-second timeout for that
+recovery seek. A startup delay can still leave a pause after the prefix ends.
 Disabling restores unity native gain and zero delay; the
 transparent per-source routing remains until the requested restart.
 

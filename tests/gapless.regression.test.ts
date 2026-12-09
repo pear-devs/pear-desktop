@@ -30,13 +30,13 @@ test.beforeEach(async ({}, info) => {
 test.afterEach(async () => {
   await app?.close();
 });
-async function setup(order = ['A', 'B', 'C']) {
+async function setup(order = ['A', 'B', 'C'], audioSampleRate = 48000) {
   await page.evaluate(
-    async ({ modules, order }) => {
+    async ({ modules, order, audioSampleRate }) => {
       const { regressionHarness } = await import(modules['gapless-regression']);
-      await regressionHarness(modules, order);
+      await regressionHarness(modules, order, audioSampleRate);
     },
-    { modules, order },
+    { modules, order, audioSampleRate },
   );
 }
 for (const timing of ['poll', 'at-end'])
@@ -133,11 +133,77 @@ test('only a completed handoff reports success and preserves the aligned delay',
   expect(await page.evaluate('harness.snapshot().delay')).toBe(0.2);
   expect(await page.evaluate('harness.snapshot().gate')).toBe(1);
 });
+
+for (const notification of ['waiting', 'poll'] as const) {
+  test(`buffering after scheduling cancels both gates and allows a fresh handoff (${notification})`, async () => {
+    await prepareSwitch();
+    const atOldSwitch = await page.evaluate((notification) => {
+      harness.model.clock = 7.42;
+      harness.model.ready = 2;
+      harness.model.playerState = 3;
+      if (notification === 'waiting')
+        harness.video.dispatchEvent(new Event('waiting'));
+      harness.model.clock = 7.7;
+      return harness.snapshot();
+    }, notification);
+    if (notification === 'waiting') {
+      expect(atOldSwitch.gate).toBe(0);
+      expect(atOldSwitch.prefixGate).toBe(1);
+    }
+    await expect.poll(() => page.evaluate('harness.snapshot().gate')).toBe(0);
+    const restored = await page.evaluate(() => harness.snapshot());
+    expect(restored.prefixGate).toBe(1);
+    expect(restored.status.active).toBe(true);
+    expect(restored.status.successes).toBe(0);
+    expect(restored.prefixes[0].stopped).toBe(false);
+    await page.evaluate(() => {
+      harness.model.ready = 4;
+      harness.model.playerState = 1;
+      harness.model.clock = 8.1;
+      harness.feedMatches(0, 1);
+    });
+    expect(
+      await page.evaluate(
+        () =>
+          harness.controller
+            .status()
+            .events?.filter(
+              (e: { event: string }) => e.event === 'handoff-scheduled',
+            ).length,
+      ),
+    ).toBe(1);
+    await page.evaluate(() => {
+      harness.feedMatches(0, 23);
+      harness.model.clock = 8.4;
+    });
+    await expect
+      .poll(() => page.evaluate('harness.controller.status().successes'))
+      .toBe(1);
+    expect(await page.evaluate('harness.controller.status().fallbacks')).toBe(
+      0,
+    );
+  });
+}
+
+test('prefix exhaustion during a scheduled stall does not report success', async () => {
+  await prepareSwitch();
+  const status = await page.evaluate(() => {
+    harness.model.ready = 2;
+    harness.model.playerState = 3;
+    harness.model.clock = 12;
+    harness.nodes.find((node) => node.kind === 'buffer')!.finish();
+    return harness.snapshot();
+  });
+  expect(status.status.successes).toBe(0);
+  expect(status.status.event).toBe('fallback-seek');
+  expect(status.gate).toBe(0);
+});
+
 for (const completion of ['seeked', 'timeout'])
   test(`failed alignment reconciles the cumulative media position before native fallback (${completion})`, async () => {
     await setup();
     await page.evaluate(
-      "harness.model.ready=0;harness.end();harness.next();harness.model.mediaTime=112.38;harness.model.clock=12;harness.nodes.find(n=>n.kind==='buffer').finish()",
+      "harness.model.ready=1;harness.end();harness.next();harness.model.mediaTime=112.38;harness.model.clock=12;harness.nodes.find(n=>n.kind==='buffer').finish()",
     );
     expect(await page.evaluate('harness.snapshot().mediaTime')).toBeCloseTo(
       112,
@@ -155,6 +221,98 @@ for (const completion of ['seeked', 'timeout'])
     expect(await page.evaluate('harness.snapshot().delay')).toBe(0);
     expect(await page.evaluate('harness.snapshot().closes')).toBe(0);
   });
+
+test('prefix exhaustion waits for a late native seekable range and resumes at the heard position', async () => {
+  await setup();
+  const waiting = await page.evaluate(() => {
+    harness.end();
+    harness.next();
+    harness.model.ready = 0;
+    harness.model.seekableEnd = 0;
+    harness.model.playerState = 3;
+    harness.pause();
+    harness.model.clock = 12;
+    harness.nodes.find((node) => node.kind === 'buffer')!.finish();
+    return harness.snapshot();
+  });
+  expect(waiting.status.active).toBe(true);
+  expect(waiting.gate).toBe(0);
+  expect(waiting.seeks).toEqual([]);
+  await page.evaluate(() => {
+    harness.model.ready = 2;
+    harness.model.seekableEnd = 111;
+  });
+  await expect
+    .poll(() => page.evaluate('harness.model.seekableReads'))
+    .toBeGreaterThan(0);
+  expect(await page.evaluate('harness.snapshot().gate')).toBe(0);
+  expect(await page.evaluate('harness.model.seeks')).toEqual([]);
+  await page.evaluate(() => {
+    harness.model.seekableEnd = 300;
+  });
+  await expect.poll(() => page.evaluate('harness.model.seeks')).toEqual([112]);
+  await page.evaluate(() => {
+    harness.model.paused = false;
+    harness.model.playerState = 1;
+    harness.model.ready = 4;
+    harness.finishSeek();
+  });
+  await expect.poll(() => page.evaluate('harness.snapshot().gate')).toBe(1);
+  expect(await page.evaluate('harness.snapshot().mediaTime')).toBe(112);
+  expect(await page.evaluate('harness.controller.status().successes')).toBe(0);
+});
+
+for (const action of ['pause', 'seek'] as const) {
+  test(`user ${action} takes priority while prefix recovery is waiting for native data`, async () => {
+    await setup();
+    const initial = await page.evaluate(() => {
+      harness.end();
+      harness.next();
+      harness.model.ready = 0;
+      harness.model.playerState = 3;
+      harness.pause();
+      harness.model.clock = 12;
+      harness.nodes.find((node) => node.kind === 'buffer')!.finish();
+      return harness.snapshot();
+    });
+    expect(initial.status.active).toBe(true);
+    await page.evaluate((action) => {
+      if (action === 'pause') harness.model.playerState = 2;
+      else harness.video.currentTime = 160;
+    }, action);
+    await expect
+      .poll(() => page.evaluate('harness.controller.status().active'))
+      .toBe(false);
+    expect(await page.evaluate('harness.model.seeks')).toEqual(
+      action === 'pause' ? [] : [160],
+    );
+    expect(await page.evaluate('harness.snapshot().gate')).toBe(1);
+  });
+}
+
+test('prefix recovery waits for all notifications from the pending alignment seek', async () => {
+  await prepareAlignmentSeek();
+  const pending = await page.evaluate(() => {
+    harness.model.clock = 12;
+    harness.nodes.find((node) => node.kind === 'buffer')!.finish();
+    harness.video.dispatchEvent(new Event('seeking'));
+    return harness.snapshot();
+  });
+  expect(pending.status.active).toBe(true);
+  expect(pending.seeks).toHaveLength(1);
+  expect(pending.gate).toBe(0);
+  await page.evaluate(() => harness.finishSeek());
+  await expect.poll(() => page.evaluate('harness.model.seeks.length')).toBe(2);
+  const recovering = await page.evaluate(() => {
+    harness.video.dispatchEvent(new Event('seeking'));
+    return harness.snapshot();
+  });
+  expect(recovering.status.active).toBe(true);
+  expect(recovering.mediaTime).toBe(112);
+  expect(recovering.gate).toBe(0);
+  await page.evaluate(() => harness.finishSeek());
+  await expect.poll(() => page.evaluate('harness.snapshot().gate')).toBe(1);
+});
 test('an actual pause is honored even while the internal alignment seek is pending', async () => {
   await setup();
   await page.evaluate('harness.end();harness.next();harness.model.clock=6.4');
@@ -164,8 +322,8 @@ test('an actual pause is honored even while the internal alignment seek is pendi
   expect(await page.evaluate('harness.snapshot().gate')).toBe(1);
 });
 
-async function prepareAlignmentSeek() {
-  await setup();
+async function prepareAlignmentSeek(audioSampleRate = 48000) {
+  await setup(undefined, audioSampleRate);
   await page.evaluate('harness.end();harness.next();harness.model.clock=6.4');
   await expect.poll(() => page.evaluate('harness.model.seeks.length')).toBe(1);
   expect(await page.evaluate('harness.model.seeking')).toBe(true);
@@ -248,6 +406,28 @@ test('a corrective seek can complete with both clocks already advancing', async 
   expect(await page.evaluate('harness.controller.status().fallbacks')).toBe(0);
 });
 
+test('24 kHz playback has enough time to accumulate 24 valid processor blocks', async () => {
+  const audioSampleRate = 24000;
+  await prepareAlignmentSeek(audioSampleRate);
+  await page.evaluate('harness.model.clock=7;harness.finishSeek()');
+  await expect
+    .poll(() => page.evaluate("harness.nodes.some(n=>n.kind==='processor')"))
+    .toBe(true);
+  const statuses = await page.evaluate((audioSampleRate) => {
+    const interval = 2048 / audioSampleRate;
+    harness.model.clock = 7.4;
+    harness.nodes.find((node) => node.kind === 'delay')!.delayTime.value = 0.2;
+    for (let i = 0; i < 23; i++) {
+      harness.feedMatches(0, 1);
+      harness.model.clock += interval;
+    }
+    const before = harness.controller.status().event;
+    harness.feedMatches(0, 1);
+    return [before, harness.controller.status().event];
+  }, audioSampleRate);
+  expect(statuses).toEqual(['bridge-start', 'handoff-scheduled']);
+});
+
 for (const gap of ['short', 'long', 'mismatched'] as const) {
   test(`only recent consistent waveform evidence authorizes a handoff (${gap})`, async () => {
     await prepareAlignmentSeek();
@@ -261,17 +441,17 @@ for (const gap of ['short', 'long', 'mismatched'] as const) {
         harness.feedMatches(offset, 1);
       };
       harness.model.clock = 7.4;
-      harness.nodes.find((n) => n.kind === 'delay')!.delayTime.value = 0.2;
+      harness.nodes.find((n) => n.kind === 'delay')!.delayTime.value =
+        gap === 'mismatched' ? 0.99 : 0.2;
       for (let i = 0; i < 23; i++) {
         if (i % 3 === 0) step(null);
         step(0);
       }
       const before = harness.controller.status().event;
       if (gap === 'long') harness.model.clock += 0.4;
-      else if (gap === 'mismatched') {
-        step(0.04);
-        harness.model.clock += 0.31;
-      }
+      // The delay is already near its maximum, so the mismatch does not
+      // schedule a correction or trip the separate long-gap reset.
+      else if (gap === 'mismatched') step(0.04);
       step(0);
       return [before, harness.controller.status().event];
     }, gap);
@@ -370,6 +550,7 @@ for (const [notification, nearby] of [
   ['poll', false],
   ['seeking', true],
   ['seeked', true],
+  ['write', true],
 ] as const) {
   test(`external seek superseding alignment preserves the user position (${notification}, ${nearby ? 'nearby' : 'distant'})`, async () => {
     await prepareAlignmentSeek();
@@ -378,11 +559,18 @@ for (const [notification, nearby] of [
       // nearby user seek. The original target was still pending just before it.
       await page.waitForTimeout(120);
     }
-    const target = await page.evaluate(
+    const seek = await page.evaluate(
       ({ notification, nearby }) => {
-        const target = nearby ? harness.model.mediaTime + 0.1 : 160;
+        const offset = notification === 'seeked' ? -0.1 : 0.1;
+        const target = nearby ? harness.model.mediaTime + offset : 160;
         if (nearby) harness.video.dispatchEvent(new Event('seeking'));
-        harness.video.currentTime = target;
+        if (notification === 'write') harness.video.currentTime = target;
+        else {
+          // A native change can bypass the JavaScript currentTime property.
+          harness.model.mediaTime = target;
+          harness.model.seeking = true;
+        }
+        const activeBeforeNotification = harness.controller.status().active;
         if (notification === 'seeking')
           harness.video.dispatchEvent(new Event('seeking'));
         else if (notification === 'seeked') harness.finishSeek();
@@ -390,10 +578,16 @@ for (const [notification, nearby] of [
           harness.model.clock = 12;
           harness.nodes.find((node) => node.kind === 'buffer')!.finish();
         }
-        return target;
+        return {
+          target,
+          activeBeforeNotification,
+          activeAfterNotification: harness.controller.status().active,
+        };
       },
       { notification, nearby },
     );
+    expect(seek.activeBeforeNotification).toBe(notification !== 'write');
+    expect(seek.activeAfterNotification).toBe(notification === 'poll');
     await expect
       .poll(() => page.evaluate('harness.controller.status().active'))
       .toBe(false);
@@ -402,8 +596,8 @@ for (const [notification, nearby] of [
       "harness.model.clock=12;harness.nodes.find(n=>n.kind==='buffer').finish()",
     );
     const result = await page.evaluate(() => harness.snapshot());
-    expect(result.mediaTime).toBe(target);
-    expect(result.seeks).toHaveLength(2);
+    expect(result.mediaTime).toBe(seek.target);
+    expect(result.seeks).toHaveLength(notification === 'write' ? 2 : 1);
     expect(result.status.successes).toBe(0);
     expect(result.status.fallbacks).toBe(1);
     expect(result.prefixes[0].stopped).toBe(true);
@@ -413,26 +607,37 @@ for (const [notification, nearby] of [
   });
 }
 
-for (const notification of ['seeking', 'seeked'] as const) {
+for (const notification of ['seeking', 'seeked', 'write'] as const) {
   test(`external seek superseding fallback recovery preserves the user position (${notification})`, async () => {
     await setup();
     await page.evaluate(
-      "harness.model.ready=0;harness.end();harness.next();harness.model.mediaTime=112.38;harness.model.clock=12;harness.nodes.find(n=>n.kind==='buffer').finish()",
+      "harness.model.ready=1;harness.end();harness.next();harness.model.mediaTime=112.38;harness.model.clock=12;harness.nodes.find(n=>n.kind==='buffer').finish()",
     );
     expect(await page.evaluate('harness.snapshot().mediaTime')).toBe(112);
     expect(await page.evaluate('harness.snapshot().gate')).toBe(0);
-    await page.evaluate((notification) => {
-      harness.video.currentTime = 160;
+    const status = await page.evaluate((notification) => {
+      if (notification === 'write') harness.video.currentTime = 160;
+      else {
+        harness.model.mediaTime = 160;
+        harness.model.seeking = true;
+      }
+      const activeBeforeNotification = harness.controller.status().active;
       if (notification === 'seeking')
         harness.video.dispatchEvent(new Event('seeking'));
-      else harness.finishSeek();
+      else if (notification === 'seeked') harness.finishSeek();
+      return {
+        activeBeforeNotification,
+        activeAfterNotification: harness.controller.status().active,
+      };
     }, notification);
+    expect(status.activeBeforeNotification).toBe(notification !== 'write');
+    expect(status.activeAfterNotification).toBe(false);
     await expect
       .poll(() => page.evaluate('harness.controller.status().active'))
       .toBe(false);
     const result = await page.evaluate(() => harness.snapshot());
     expect(result.mediaTime).toBe(160);
-    expect(result.seeks).toEqual([112, 160]);
+    expect(result.seeks).toEqual(notification === 'write' ? [112, 160] : [112]);
     expect(result.status.successes).toBe(0);
     expect(result.gate).toBe(1);
     expect(result.delay).toBe(0);
