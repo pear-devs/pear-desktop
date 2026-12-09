@@ -43,14 +43,14 @@ output. The native delay-to-analysis input edge is removed independently before
 releasing output, on both completion and cancellation. If the prefix runs out
 before alignment, the controller remembers how much played and waits for the
 incoming media and its seekable range. Media resource changes retire outstanding
-seeks and waveform evidence. Several native audio blocks must match the prepared
-next-song prefix before the controller issues an automatic seek. This also covers
-reused media URLs. The heard position is retained while confirmation is pending.
-The controller waits for a recovery seek to complete for up to one second. If
-native playback is available but the controller cannot verify or seek to the
-heard position, it opens
-the native output within one second of observing playable media. A startup delay
-can still leave a pause after the prefix ends.
+seeks and waveform evidence. The controller requires matches across a short
+span of the next-song prefix before it issues an automatic seek. A recovery seek
+starts just before the heard position so that fresh native audio can confirm the
+destination while the output stays muted. Failed verification restores the
+previous native position when that position remains seekable. The controller
+returns to ordinary playback if the playable source cannot be verified or the
+position cannot be recovered within the bounded wait. A startup delay can still
+leave a pause after the prefix ends.
 Disabling restores unity native gain and zero delay; the
 transparent per-source routing remains until the requested restart.
 

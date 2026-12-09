@@ -62,6 +62,8 @@ export async function regressionHarness(
       configurable: true,
       get: () => model.mediaTime,
       set: (value: number) => {
+        if (model.playerTime !== undefined)
+          model.playerTime += value - model.mediaTime;
         model.mediaTime = value;
         model.seeks.push(value);
         model.seeking = true;
@@ -260,11 +262,18 @@ export async function regressionHarness(
       model.seeking = false;
       video.dispatchEvent(new Event('seeked'));
     },
-    feedIdentity(matching = true) {
+    feedIdentity(
+      which: 'matches' | 'other' | 'ambiguous' | 'shared-opening' = 'matches',
+      count = Math.ceil(0.52 / interval) + 1,
+    ) {
       const silence = new Float32Array(2048);
       emitBlock(silence, silence, model.clock);
       model.clock += 0.55;
-      for (let i = 0; i < 3; i++) {
+      for (
+        let i = 0;
+        i < count && !model.seeking && controller.status().active;
+        i++
+      ) {
         if (i) {
           model.clock += interval;
           model.mediaTime += interval;
@@ -273,11 +282,35 @@ export async function regressionHarness(
         const songTime = model.playerTime ?? model.mediaTime - 100;
         const delay = nodes.find((node) => node.kind === 'delay')!.delayTime
           .value;
-        emitBlock(
-          silence,
-          matching ? block(Math.max(0, songTime - delay)) : silence,
-          model.clock,
+        const native =
+          which === 'other' || (which === 'shared-opening' && i >= 3)
+            ? block(Math.max(0, songTime - delay) + 4)
+            : which === 'ambiguous' && i % 3 === 2
+              ? silence
+              : block(Math.max(0, songTime - delay));
+        emitBlock(silence, native, model.clock);
+      }
+    },
+    finishRecovery(wrongAudio = false) {
+      model.seeking = false;
+      video.dispatchEvent(new Event('seeked'));
+      const advance = (seconds: number) => {
+        model.clock += seconds;
+        model.mediaTime += seconds;
+        if (model.playerTime !== undefined) model.playerTime += seconds;
+      };
+      advance(0.33);
+      for (
+        let i = 0;
+        i < Math.ceil(0.65 / interval) && controller.status().active;
+        i++
+      ) {
+        const expected = model.playerTime ?? model.mediaTime - 100;
+        const native = block(
+          wrongAudio ? expected - 4 : Math.max(0, expected - 0.04),
         );
+        emitBlock(new Float32Array(native.length), native, model.clock);
+        if (controller.status().active) advance(interval);
       }
     },
     feedMatches(

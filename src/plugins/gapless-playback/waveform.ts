@@ -11,12 +11,12 @@ export function downsample(data: Float32Array, stride: number) {
 
 // Correlate actual audio rather than assuming two media clocks agree after a
 // seek. A low-energy or ambiguous window cannot authorize a handoff.
-export function matchWaveform(
+export function inspectWaveform(
   reference: Float32Array,
   probe: Float32Array,
   near: number,
   sampleRate: number,
-) {
+): { match?: { at: number; quality: number }; mismatch?: true } | undefined {
   if (!probe.length) return;
   let mean = 0,
     power = 0;
@@ -64,7 +64,7 @@ export function matchWaveform(
       at = index;
     }
   }
-  if (best < 0.82) return;
+  if (best < 0.82) return { mismatch: true };
   const neighborhood = Math.max(2, Math.ceil(sampleRate * 0.0015));
   for (let i = 0; i < scores.length; i++) {
     if (Math.abs(begin + i - at) <= neighborhood) continue;
@@ -77,5 +77,14 @@ export function matchWaveform(
     )
       return;
   }
-  return { at, quality: Math.min(1, best) };
+  return { match: { at, quality: Math.min(1, best) } };
+}
+
+export function matchWaveform(
+  reference: Float32Array,
+  probe: Float32Array,
+  near: number,
+  sampleRate: number,
+) {
+  return inspectWaveform(reference, probe, near, sampleRate)?.match;
 }
