@@ -55,6 +55,7 @@ interface Output {
     p: GaplessPlayer,
     options: { cursor?: NativePosition; event?: Event; heldPosition?: number },
   ): void;
+  setRecoveryRate(active: boolean): void;
   refresh(): void;
   update(): void;
   release(): void;
@@ -345,7 +346,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       | undefined;
     let pauseTimeWatch: ReturnType<typeof watchMediaProperty>;
     let rateWatch: ReturnType<typeof watchMediaProperty>;
-    let rateBeforeHeldSeek: number | undefined;
+    let nativeRateHold: { rate: number; resumeRate: number } | undefined;
     let writingRate = false;
     let activity: { at: number; value: number }[] = [];
     let rates: { at: number; value: number }[] = [];
@@ -390,6 +391,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         );
         if (heldPosition == null) updateRetained(p, event);
         else holdRetainedPosition(retained, heldPosition);
+      },
+      setRecoveryRate(active) {
+        if (active && video.playbackRate !== 1) holdNativeRate(1);
+        else if (!active && nativeRateHold?.rate === 1) restoreNativeRate();
       },
       refresh() {
         result.update();
@@ -526,14 +531,21 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     }
 
     function restoreNativeRate() {
-      const rate = rateBeforeHeldSeek;
-      rateBeforeHeldSeek = undefined;
-      if (rate != null && video.playbackRate === 0) writeNativeRate(rate);
+      const hold = nativeRateHold;
+      nativeRateHold = undefined;
+      if (hold && video.playbackRate === hold.rate)
+        writeNativeRate(hold.resumeRate);
     }
 
-    function pinNativeRate() {
-      rateBeforeHeldSeek ??= video.playbackRate;
-      writeNativeRate(0);
+    function holdNativeRate(rate: number) {
+      nativeRateHold ??= { rate, resumeRate: video.playbackRate };
+      nativeRateHold.rate = rate;
+      if (video.playbackRate !== rate) writeNativeRate(rate);
+    }
+
+    function rememberRequestedRate(hold: NonNullable<typeof nativeRateHold>) {
+      hold.resumeRate = video.playbackRate;
+      if (video.playbackRate !== hold.rate) writeNativeRate(hold.rate);
     }
 
     function resourceChanged(retainedOutput: NonNullable<typeof retained>) {
@@ -561,7 +573,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           if (holdNativePlayback) {
             // Native audio can still render the old stream during a seek. Pin
             // the playhead so new samples also wait for the output gate.
-            pinNativeRate();
+            holdNativeRate(0);
             if (released || retained?.pause !== pause || pause.seek !== seek)
               return true;
           }
@@ -579,12 +591,17 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     function releasePositionControl(position?: number, reloading = false) {
       const p = document.querySelector<GaplessPlayer>('#movie_player');
       const id = p?.getVideoData?.()?.video_id;
-      const pause = retained?.pause;
-      const heldSeek = rateBeforeHeldSeek != null ? pause?.seek : undefined;
+      const pinnedPause =
+        nativeRateHold?.rate === 0 ? retained?.pause : undefined;
+      const sameResource = retained && !resourceChanged(retained);
       const sameTrack =
-        id === target || (!id && !!(retained?.heldPosition || heldSeek));
-      if (heldSeek && retained && resourceChanged(retained)) reloading = true;
-      const interruptedSeek = sameTrack && reloading ? heldSeek : undefined;
+        id === target ||
+        (!id && !!(retained?.heldPosition || pinnedPause || sameResource));
+      if (pinnedPause && !sameResource) reloading = true;
+      const reloadPosition =
+        sameTrack && reloading
+          ? (pinnedPause?.seek?.target ?? pinnedPause?.heard)
+          : undefined;
       const requested =
         sameTrack && position != null && Number.isFinite(position)
           ? Math.max(0, position)
@@ -595,17 +612,16 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         !reloading &&
         requested != null &&
         video.seeking &&
-        (heldSeek ||
-          (retained.heldPosition &&
-            !retained.heldPosition.reloading &&
-            !resourceChanged(retained))) &&
+        (pinnedPause ||
+          (sameResource &&
+            (retained.pause?.held ||
+              (retained.heldPosition && !retained.heldPosition.reloading)))) &&
         !playerPaused(p, video)
       ) {
         // A new user seek is already underway. Wait for it, without issuing
         // another seek or exposing the previous stream during the change.
         const target = video.currentTime;
-        const resumePause: NativePause =
-          heldSeek && pause ? pause : { heard: target, settled: false };
+        const resumePause: NativePause = { heard: target, settled: false };
         resumePause.seek = {
           target,
           at: performance.now(),
@@ -614,7 +630,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         retained.heldPosition = undefined;
         retained.pause = resumePause;
         try {
-          if (!heldSeek) pinNativeRate();
+          if (!pinnedPause) holdNativeRate(0);
         } catch {
           result.release();
         }
@@ -623,7 +639,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       if (
         !retained ||
         !p ||
-        (!interruptedSeek &&
+        (reloadPosition == null &&
           ((!retained.heldPosition &&
             requested == null &&
             video.paused &&
@@ -643,11 +659,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         if (reloading) retained.heldPosition.reloading = true;
         return;
       }
-      holdRetainedPosition(
-        retained,
-        requested ?? interruptedSeek?.target,
-        reloading,
-      );
+      holdRetainedPosition(retained, requested ?? reloadPosition, reloading);
     }
 
     function holdRetainedPosition(
@@ -903,7 +915,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         armPauseOutput(pause, false);
       }
       if (pause.seek) {
-        if (rateBeforeHeldSeek != null) {
+        if (nativeRateHold?.rate === 0) {
           if (
             video.seeking ||
             video.readyState < 3 ||
@@ -912,6 +924,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
             return;
           // A settled seek can outlive a lost notification. The native clock
           // is still pinned, so releasing here cannot skip its first samples.
+          pause.heard = video.currentTime;
           pause.seek = undefined;
           pause.settled = true;
         } else {
@@ -931,7 +944,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           return;
         }
       }
-      if (rateBeforeHeldSeek != null && pause.settled) {
+      if (nativeRateHold?.rate === 0 && pause.settled) {
         if (!paused) result.release();
         return;
       }
@@ -950,6 +963,12 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
 
     function onControl(event: Event) {
       if (event.type === 'volumechange') result.update();
+      else if (
+        event.type === 'ratechange' &&
+        nativeRateHold &&
+        video.playbackRate !== nativeRateHold.rate
+      )
+        rememberRequestedRate(nativeRateHold);
       else if (retained) {
         if (retained.heldPosition) {
           const p = document.querySelector<GaplessPlayer>('#movie_player');
@@ -958,10 +977,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         }
         if (
           event.type === 'emptied' ||
-          (rateBeforeHeldSeek != null &&
+          (nativeRateHold?.rate === 0 &&
             (event.type === 'loadstart' || resourceChanged(retained)))
         ) {
-          const wasPinned = rateBeforeHeldSeek != null;
+          const wasPinned = nativeRateHold?.rate === 0;
           releasePositionControl(undefined, true);
           if (wasPinned && retained?.heldPosition) {
             const p = document.querySelector<GaplessPlayer>('#movie_player');
@@ -971,11 +990,6 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         }
         const pause = retained.pause;
         if (event.type === 'ratechange') {
-          if (rateBeforeHeldSeek != null && video.playbackRate !== 0) {
-            rateBeforeHeldSeek = video.playbackRate;
-            writeNativeRate(0);
-            return;
-          }
           if (!pause) {
             recordRateChange(audioEventTime(ctx.currentTime, event));
             return;
@@ -1009,6 +1023,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
             releasePositionControl(video.currentTime);
             return;
           }
+          if (nativeRateHold?.rate === 0) pause.heard = video.currentTime;
           pause.seek = undefined;
           pause.settled = true;
           retained.cursor = sampleNativePosition(video, ctx);
@@ -1019,10 +1034,8 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     }
     rateWatch = watchMediaProperty(video, 'playbackRate', () => {
       if (writingRate) return;
-      if (rateBeforeHeldSeek != null) {
-        rateBeforeHeldSeek = video.playbackRate;
-        writeNativeRate(0);
-      } else recordRateChange(ctx.currentTime);
+      if (nativeRateHold) rememberRequestedRate(nativeRateHold);
+      else recordRateChange(ctx.currentTime);
     });
     for (const type of controlEvents) video.addEventListener(type, onControl);
     const watch = setInterval(() => {
@@ -2054,13 +2067,13 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       return nativeConfirmed && label(p.getVideoData()?.video_id) === 'next';
     }
 
-    function nativePlayable() {
+    function nativePlayable(requireNormalRate = true) {
       return (
         !video.paused &&
         !video.ended &&
         !video.seeking &&
         video.readyState >= 3 &&
-        video.playbackRate === 1 &&
+        (!requireNormalRate || video.playbackRate === 1) &&
         p.querySelector('video') === video &&
         label(p.getVideoData()?.video_id) === 'next'
       );
@@ -2172,6 +2185,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       if (!nativeConfirmed || paused) invalidateAlignment();
       watchNativeSeek();
       if (paused) {
+        output.setRecoveryRate(false);
         recovery.probe = undefined;
         recovery.playableDeadline = undefined;
         source?.stop();
@@ -2183,7 +2197,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     function recoverPosition() {
       if (!recovery) return;
       if (recovery.paused) {
-        if (shouldStopForPause() || !nativePlayable()) return;
+        if (shouldStopForPause() || !nativePlayable(false)) return;
+        // Waveform verification runs at the original speed under the mute.
+        // Release restores the latest rate without changing the heard position.
+        output?.setRecoveryRate(true);
         recovery.paused = false;
         recovery.resumedAt = time();
         monitorNative();
@@ -2379,6 +2396,18 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         pendingSeek.sawSeeking = true;
       }
       if (type === 'ratechange' && video.playbackRate !== 1) {
+        observeNativeOutput();
+        if (bridging && !nativeOutputStarted) {
+          if (recovery?.paused) return;
+          if (shouldStopForPause()) {
+            pauseTransition(event);
+            return;
+          }
+          if (recovery?.resumedAt != null) {
+            output?.setRecoveryRate(true);
+            return;
+          }
+        }
         stop('playback rate changed', event);
         return;
       }
@@ -2454,7 +2483,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           output.retain(p, { cursor: nativeGateCursor, event });
         else if (
           bridging &&
-          (reason === 'external seek' || reason === 'playback rate changed') &&
+          reason === 'external seek' &&
           !video.paused &&
           !video.ended &&
           p.querySelector('video') === video &&
@@ -2463,8 +2492,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         ) {
           const id = p.getVideoData()?.video_id;
           if (!id || id === next.videoId)
-            // A user control owns the position/rate, but only playback intent
-            // can open the gate while the media is still running behind it.
+            // Keep the user's new position muted until the player resumes.
             output.retain(p, { heldPosition: video.currentTime });
           else output.release();
         } else output.release();

@@ -437,6 +437,7 @@ for (const variation of [
           mutedBlocks: number;
           audibleSamples: number;
           firstResumed?: number;
+          lastHeard?: number;
           completionBlock?: number;
           audibleBlock?: number;
           rateAfterResume: number;
@@ -461,6 +462,10 @@ for (const variation of [
         result.completionBlock!,
       );
     }
+    if (variation === 'rate change during player pause')
+      expect(Math.abs(result.firstResumed! - result.lastHeard!)).toBeLessThan(
+        0.08,
+      );
   });
 }
 
@@ -474,6 +479,7 @@ for (const { pauseMs, variation } of [
   { pauseMs: 600, variation: 'late pause' },
   { pauseMs: 100, variation: 'zero-delay player pause' },
   { pauseMs: 100, variation: 'zero-delay player pause without native pause' },
+  { pauseMs: 100, variation: 'zero-delay player pause with a seek on resume' },
   { pauseMs: 80, variation: 'rapid resume' },
 ] as const) {
   test(`committed native output resumes from the last audible PCM (${variation ?? `${pauseMs}ms pause`})`, async () => {
@@ -497,14 +503,23 @@ for (const { pauseMs, variation } of [
           firstResumed: number;
           silence: number;
           delayAfter: number;
+          firstAudibleBlock: number;
+          completionBlock?: number;
         };
       },
       { modules, pauseMs, variation },
     );
     if (variation !== 'rapid resume') expect(result.silence).toBeLessThan(1e-6);
-    expect(Math.abs(result.firstResumed - result.lastHeard)).toBeLessThan(
-      0.045,
-    );
+    if (variation === 'zero-delay player pause with a seek on resume') {
+      expect(result.firstResumed).toBeCloseTo(9.25, 2);
+      expect(result.firstAudibleBlock).toBeGreaterThanOrEqual(
+        result.completionBlock!,
+      );
+    } else {
+      expect(Math.abs(result.firstResumed - result.lastHeard)).toBeLessThan(
+        0.045,
+      );
+    }
     expect(result.delayAfter).toBe(0);
   });
 }
@@ -514,6 +529,8 @@ for (const { variation, selected } of [
   { variation: 'held reload with delayed seeked', selected: 115 },
   { variation: 'held reload superseded during seek', selected: 118.25 },
   { variation: 'held reload superseded without track id', selected: 118.25 },
+  { variation: 'held reload after paused seek completion', selected: 118.25 },
+  { variation: 'held reload first seek without track id', selected: 115 },
   { variation: 'held reload restarted during seek', selected: 115 },
   { variation: 'held reload replaced by another track', selected: 0 },
   { variation: 'newer held seek', selected: 118.25 },
@@ -557,6 +574,7 @@ for (const { variation, selected } of [
           resumeBlock: number;
           completionBlock?: number;
           positionWhileNotificationDelayed?: number;
+          pauseAfterSeek?: { rate: number; position: number; trusted: boolean };
           playbackRateAfterResume: number;
         };
       },
@@ -581,7 +599,13 @@ for (const { variation, selected } of [
         variation === 'repeated fragment startup' ? 25 : 15;
       expect(result.beforeResume).toBeGreaterThan(fragmentPosition);
       expect(result.beforeResume).toBeLessThan(fragmentPosition + 1);
-    } else if (variation.startsWith('held reload superseded')) {
+    } else if (variation === 'held reload first seek without track id') {
+      expect(result.beforeResume).toBeGreaterThan(0.15);
+      expect(result.beforeResume).toBeLessThan(1);
+    } else if (
+      variation.startsWith('held reload superseded') ||
+      variation === 'held reload after paused seek completion'
+    ) {
       expect(result.beforeResume).toBeGreaterThan(115.15);
       expect(result.beforeResume).toBeLessThan(selected);
     } else expect(result.beforeResume - selected).toBeGreaterThan(0.15);
@@ -596,6 +620,16 @@ for (const { variation, selected } of [
         result.completionBlock!,
       );
       expect(result.positionWhileNotificationDelayed).toBeCloseTo(selected, 6);
+    }
+    if (variation === 'held reload after paused seek completion') {
+      expect(result.pauseAfterSeek).toEqual({
+        position: selected,
+        rate: 0,
+        trusted: true,
+      });
+      expect(result.firstAudibleBlock).toBeGreaterThanOrEqual(
+        result.completionBlock!,
+      );
     }
     expect(result.playbackRateAfterResume).toBe(1);
     expect(Math.abs(result.firstResumed - selected)).toBeLessThan(0.015);
