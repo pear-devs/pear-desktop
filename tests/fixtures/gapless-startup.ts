@@ -3,10 +3,12 @@
 export async function checkDelayedNativeStartup(
   modules: Record<string, string>,
   explicitPause: boolean,
+  pauseMs?: number,
 ) {
   const { createGaplessPlayback } = await import(modules.controller);
   const { concat, frame, mediaHeader } = await import(modules['gapless-ump']);
   const { wav } = await import(modules['gapless-audio']);
+  const { matchWaveform } = await import(modules.waveform);
   const controller = createGaplessPlayback();
   const player = document.createElement('div');
   player.id = 'movie_player';
@@ -40,6 +42,9 @@ export async function checkDelayedNativeStartup(
     },
   });
   const context = new AudioContext();
+  const createDelay = context.createDelay.bind(context);
+  let delay: DelayNode | undefined;
+  context.createDelay = (maximum) => (delay = createDelay(maximum));
   const buffer = context.createBuffer(
     1,
     context.sampleRate * 12,
@@ -68,7 +73,12 @@ export async function checkDelayedNativeStartup(
   view.setUint32(40, samples.length * 2, true);
   for (let index = 0; index < samples.length; index++) {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-    const value = Math.round((seed / 0xffffffff - 0.5) * 12000);
+    const noise = (seed / 0xffffffff - 0.5) * 12000;
+    const value = Math.round(
+      pauseMs == null
+        ? noise
+        : noise * 0.4 + (samples[index - 1] ?? 0) * 32768 * 0.6,
+    );
     samples[index] = value / 32768;
     view.setInt16(44 + index * 2, value, true);
   }
@@ -119,6 +129,72 @@ export async function checkDelayedNativeStartup(
     analyser.getFloatTimeDomainData(data);
     return data.reduce((sum, value) => sum + value * value, 0) / data.length;
   };
+  async function measurePause(ms: number) {
+    // Exercise a known nonzero delay on the real, already committed route.
+    delay!.delayTime.value = 0.32;
+    await wait(450);
+    const pcm: number[] = [];
+    const capture = context.createScriptProcessor(1024, 1, 1);
+    capture.onaudioprocess = ({ inputBuffer }) =>
+      pcm.push(...inputBuffer.getChannelData(0));
+    analyser.connect(capture).connect(context.destination);
+    await until(
+      () => pcm.length >= context.sampleRate * 0.12,
+      'No PCM capture',
+    );
+    const nativeBeforePause = video.currentTime;
+    model.state = 2;
+    video.pause();
+    await wait(ms);
+    const silence = energy();
+    model.state = 1;
+    await video.play();
+    await wait(480);
+    capture.onaudioprocess = null;
+    analyser.disconnect(capture);
+    capture.disconnect();
+
+    // Locate the two sides of the muted interval, then match actual PCM back
+    // to the WAV. Keep the correlation windows clear of either gate edge.
+    const block = 128;
+    const active = Array.from(
+      { length: Math.floor(pcm.length / block) },
+      (_, i) =>
+        pcm
+          .slice(i * block, (i + 1) * block)
+          .some((value) => Math.abs(value) > 1e-4),
+    );
+    const first = active.indexOf(true);
+    const silenceAt = active.findIndex(
+      (flag, i) => !flag && i > first && !active[i + 1] && !active[i + 2],
+    );
+    const audibleAgain = active.findIndex((flag, i) => flag && i > silenceAt);
+    if (first < 0 || silenceAt < first + 4 || audibleAgain < silenceAt + 3)
+      throw Error('Missing the muted interval in the output PCM');
+    const match = (start: number, end: number, near: number) => {
+      const result = matchWaveform(
+        samples,
+        Float32Array.from(pcm.slice(start * block, end * block)),
+        near,
+        context.sampleRate,
+      );
+      if (!result) throw Error('Unrecognized pause/resume output');
+      return result.at;
+    };
+    const lastHeard =
+      (match(silenceAt - 4, silenceAt - 1, nativeBeforePause - 0.32) +
+        4 * block) /
+      context.sampleRate;
+    const firstResumed =
+      (match(audibleAgain + 1, audibleAgain + 4, nativeBeforePause) - block) /
+      context.sampleRate;
+    return {
+      lastHeard,
+      firstResumed,
+      silence,
+      delayAfter: delay!.delayTime.value,
+    };
+  }
   let resumeTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     video.src = urls[0];
@@ -157,12 +233,18 @@ export async function checkDelayedNativeStartup(
     } else {
       await until(
         () =>
-          controller.status().successes === 1 && !controller.status().active,
-        'No completed handoff',
+          !controller.status().active &&
+          (controller.status().successes === 1 ||
+            (pauseMs != null &&
+              controller.status().reason === 'native handoff interrupted')),
+        'Native output did not take over',
       );
       await wait(100);
     }
+    const pauseContinuity =
+      pauseMs == null ? undefined : await measurePause(pauseMs);
     return {
+      pauseContinuity,
       nativePausedDuringLoading,
       bridgeActiveDuringLoading,
       bridgeEnergy,

@@ -402,6 +402,31 @@ for (const explicitPause of [false, true]) {
   });
 }
 
+for (const pauseMs of [100, 600]) {
+  test(`committed native output resumes from the last audible PCM (${pauseMs}ms pause)`, async () => {
+    const result = await page.evaluate(
+      async ({ modules, pauseMs }) => {
+        const { checkDelayedNativeStartup } = await import(
+          modules['gapless-startup']
+        );
+        return (await checkDelayedNativeStartup(modules, false, pauseMs))
+          .pauseContinuity as {
+          lastHeard: number;
+          firstResumed: number;
+          silence: number;
+          delayAfter: number;
+        };
+      },
+      { modules, pauseMs },
+    );
+    expect(result.silence).toBeLessThan(1e-6);
+    expect(Math.abs(result.firstResumed - result.lastHeard)).toBeLessThan(
+      0.045,
+    );
+    expect(result.delayAfter).toBe(0);
+  });
+}
+
 for (const [outcome, preparationDelay] of [
   ['pause', 0],
   ['rate', 0],
@@ -440,7 +465,9 @@ for (const [outcome, preparationDelay] of [
       expect(result.successes).toBe(1);
       expect(result.fallbacks).toBe(0);
       expect(result.delayBefore).toBeGreaterThan(0.01);
-      expect(result.delayAfter).toBeCloseTo(result.delayBefore, 5);
+      if (outcome === 'complete')
+        expect(result.delayAfter).toBeCloseTo(result.delayBefore, 5);
+      else expect(result.delayAfter).toBe(0);
     } else {
       expect(result.successes).toBe(0);
       expect(result.fallbacks).toBe(outcome === 'pause' ? 0 : 1);

@@ -26,8 +26,10 @@ cancelled so the available prefix stays audible before the gate opens. Once the
 native gate opens, playback stays with the native player during a later stall
 and keeps the aligned delay for that media resource. A seek or resource reload
 releases the delay, including a same-track restart that emits only `emptied`.
-An explicit pause mutes queued delayed audio immediately. Playback resumes on
-the native timeline, discarding any delayed samples queued before the pause.
+An explicit pause mutes queued audio immediately and retires the delay. On the
+same seekable resource, a corrective native seek preserves the last audible
+position for resume. Only delay that still contains unheard audio is subtracted.
+A manual seek takes over, and an unavailable seek falls back to native playback.
 The previous track's delayed tail drains before changing the next track's
 native delay. Post-seek analysis
 waits for queued input to drain from the time the owned seek completes.
@@ -59,8 +61,9 @@ can restore an owned seek on the same resource while the native gate remains
 closed. Recent aligned audio can preserve the prefix position on pause. If a
 tentative seek still lacks fresh alignment, the prefix stops immediately and
 the heard position is verified on resume. Pausing during that verification
-retains the same heard position for the next resume unless a user seek
-supersedes it. A discontinuous native position
+retains the same heard position for the next resume, including after the same
+track reloads and while fresh verification is pending. A user seek supersedes
+this position. A discontinuous native position
 change takes precedence even before its seek event arrives. Wall time spent
 stopped supplies no allowance for native playback progress. The controller
 returns to ordinary playback if the playable source cannot be verified or the
