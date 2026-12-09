@@ -16,16 +16,17 @@ prefix and native audio share downstream audio-plugin connections. Global
 `AudioContext` prototypes are not replaced. No capture stream or second playback
 context is created, and the application's context is never closed by cleanup.
 
-Handoff requires 24 unambiguous matching analysis windows, an offset below 1.5 ms, and at
+Handoff requires 24 unambiguous matching analysis windows within 1.8 seconds,
+an offset below 1.5 ms, and at
 least five seconds of prefix playback. Both gain gates are scheduled on the same
 audio clock. The previous track's delayed tail drains before changing the next
 track's native delay. Post-seek analysis waits for queued pre-seek input blocks to drain, measured from
 the owned seek completing rather than only from its assignment.
 While a seek is pending, the media position must match the requested target.
-When the media element leaves `seeking`, the controller also checks elapsed
-time and the player clock so that playback advancing before `seeked` can still
-complete the internal seek. A newer external seek cancels the bridge and
-recovery without rewriting the user's position.
+The active bridge observes writes to its own media element so a newer seek
+cancels it without rewriting the user's position. When the element leaves
+`seeking`, the controller checks elapsed time and the player clock to allow
+playback that has already advanced before `seeked` is handled.
 During a bridge, a paused media element can still belong to a player that is
 playing or buffering. The controller uses the optional player-state API to keep
 the prefix audible through that loading interval. A player PAUSED state remains

@@ -221,6 +221,67 @@ for (const completion of ['poll', 'seeked'] as const) {
   });
 }
 
+test('a corrective seek can complete with both clocks already advancing', async () => {
+  await prepareAlignmentSeek();
+  await page.evaluate('harness.model.clock=7;harness.finishSeek()');
+  await expect
+    .poll(() => page.evaluate("harness.nodes.some(n=>n.kind==='processor')"))
+    .toBe(true);
+  await page.evaluate('harness.model.clock=7.4;harness.feedMatches(-0.25)');
+  expect(await page.evaluate('harness.model.seeks.length')).toBe(2);
+  await page.evaluate(() => harness.video.dispatchEvent(new Event('seeking')));
+  // The last poll still sees the requested target. Chromium can report most of
+  // the whole seek interval as playback progress in the completion callback.
+  await page.waitForTimeout(105);
+  await page.evaluate(() => {
+    harness.model.mediaTime += 0.08;
+    harness.model.clock = 7.6;
+    harness.finishSeek();
+  });
+  expect(await page.evaluate('harness.controller.status().active')).toBe(true);
+  await page.evaluate(
+    "harness.model.clock=8;harness.nodes.find(n=>n.kind==='delay').delayTime.value=.2;harness.feedMatches();harness.model.clock=8.4",
+  );
+  await expect
+    .poll(() => page.evaluate('harness.controller.status().successes'))
+    .toBe(1);
+  expect(await page.evaluate('harness.controller.status().fallbacks')).toBe(0);
+});
+
+for (const gap of ['short', 'long', 'mismatched'] as const) {
+  test(`only recent consistent waveform evidence authorizes a handoff (${gap})`, async () => {
+    await prepareAlignmentSeek();
+    await page.evaluate('harness.model.clock=7;harness.finishSeek()');
+    await expect
+      .poll(() => page.evaluate("harness.nodes.some(n=>n.kind==='processor')"))
+      .toBe(true);
+    const events = await page.evaluate((gap) => {
+      const step = (offset: number | null) => {
+        harness.model.clock += 0.043;
+        harness.feedMatches(offset, 1);
+      };
+      harness.model.clock = 7.4;
+      harness.nodes.find((n) => n.kind === 'delay')!.delayTime.value = 0.2;
+      for (let i = 0; i < 23; i++) {
+        if (i % 3 === 0) step(null);
+        step(0);
+      }
+      const before = harness.controller.status().event;
+      if (gap === 'long') harness.model.clock += 0.4;
+      else if (gap === 'mismatched') {
+        step(0.04);
+        harness.model.clock += 0.31;
+      }
+      step(0);
+      return [before, harness.controller.status().event];
+    }, gap);
+    expect(events).toEqual([
+      'bridge-start',
+      gap === 'short' ? 'handoff-scheduled' : 'bridge-start',
+    ]);
+  });
+}
+
 for (const playerState of [-1, 0, 1, 3, 5]) {
   test(`native loading pause retains the prefix and later completes handoff (player state ${playerState})`, async () => {
     await setup();

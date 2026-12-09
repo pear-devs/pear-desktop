@@ -60,6 +60,7 @@ interface PendingSeek {
   playerTarget: number;
   requestedAt: number;
   lastSeekingAt: number;
+  sawSeeking: boolean;
 }
 interface CapturedRequest {
   url: string;
@@ -79,6 +80,50 @@ const seekTolerance = 0.02;
 function atSeekTarget(position: number, target: number) {
   // Allow ordinary media-time rounding, not a different requested position.
   return Math.abs(position - target) <= seekTolerance;
+}
+
+function watchMediaTime(video: HTMLVideoElement, onWrite: () => void) {
+  const own = Object.getOwnPropertyDescriptor(video, 'currentTime');
+  const descriptor:
+    | {
+        get?: (this: HTMLMediaElement) => number;
+        set?: (this: HTMLMediaElement, value: number) => void;
+        enumerable?: boolean;
+      }
+    | undefined =
+    own ??
+    Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime');
+  const get = descriptor?.get;
+  const set = descriptor?.set;
+  if (!get || !set || own?.configurable === false) return;
+
+  const observedSet = function (this: HTMLMediaElement, value: number) {
+    set.call(this, value);
+    if (this === video) onWrite();
+  };
+
+  try {
+    Object.defineProperty(video, 'currentTime', {
+      configurable: true,
+      enumerable: descriptor?.enumerable,
+      get,
+      set: observedSet,
+    });
+  } catch {
+    return;
+  }
+
+  return {
+    write: (time: number) => set.call(video, time),
+    isWatching: () =>
+      Object.getOwnPropertyDescriptor(video, 'currentTime')?.set ===
+      observedSet,
+    restore() {
+      if (!this.isWatching()) return;
+      if (own) Object.defineProperty(video, 'currentTime', own);
+      else Reflect.deleteProperty(video, 'currentTime');
+    },
+  };
 }
 
 function successor(queue: QueueAPI | undefined, currentId: string) {
@@ -283,12 +328,13 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     const parts = new Map<number, Uint8Array<ArrayBuffer>>();
     let seekAt: number | undefined;
     let pendingSeek: PendingSeek | undefined;
+    let mediaTimeWatch: ReturnType<typeof watchMediaTime>;
     let seekDone = false,
       terminal = false;
     let handoffCompleted = false,
       closing = false;
-    let stable = 0,
-      sampleRate = 6000,
+    const alignedWindows: number[] = [];
+    let sampleRate = 6000,
       stride = 1;
     let reference = new Float32Array();
     let analysis:
@@ -751,7 +797,8 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       const sinceSeeking = (now - pendingSeek.lastSeekingAt) / 1000;
       return (
         atSeekTarget(playerPosition, pendingSeek.playerTarget) ||
-        (advance <= sinceSeeking + seekTolerance &&
+        ((mediaTimeWatch?.isWatching() ||
+          advance <= sinceSeeking + seekTolerance) &&
           atSeekTarget(playerPosition, pendingSeek.playerTarget + advance))
       );
     }
@@ -771,9 +818,14 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         playerTarget,
         requestedAt,
         lastSeekingAt: requestedAt,
+        sawSeeking: false,
       };
       try {
-        video.currentTime = mediaTarget;
+        mediaTimeWatch ??= watchMediaTime(video, () => {
+          if (pendingSeek) stop('external seek');
+        });
+        if (mediaTimeWatch?.isWatching()) mediaTimeWatch.write(mediaTarget);
+        else video.currentTime = mediaTarget;
         return true;
       } catch {
         stop('native seek unavailable');
@@ -800,13 +852,24 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       const near = ctx.currentTime - bridgeAt;
       const a = match(sample(inputBuffer.getChannelData(0)), near);
       const b = match(sample(inputBuffer.getChannelData(1)), near);
-      if (!a || !b) {
-        stable = 0;
-        return;
-      }
+      if (!a || !b) return;
       const delta = (b.at - a.at) / sampleRate;
       if (Math.abs(delta) < 0.0015) {
-        if (++stable < 24 || near < 5 || near + 0.22 >= clip.duration) return;
+        // Repeated notes can give a block several equally plausible positions.
+        // Count recent unique matches across short gaps, with a fresh match at
+        // the switch. A confirmed mismatch below clears the entire run.
+        const lastAligned = alignedWindows.at(-1);
+        if (lastAligned !== undefined && near - lastAligned > 0.35)
+          alignedWindows.length = 0;
+        while (alignedWindows.length && near - alignedWindows[0] > 1.8)
+          alignedWindows.shift();
+        alignedWindows.push(near);
+        if (
+          alignedWindows.length < 24 ||
+          near < 5 ||
+          near + 0.22 >= clip.duration
+        )
+          return;
         switchAt = ctx.currentTime + 0.075;
         bridgeGate.gain.setValueAtTime(0, switchAt);
         output.gate.gain.setValueAtTime(1, switchAt);
@@ -819,7 +882,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         add('handoff-scheduled', pendingHandoff);
         return;
       }
-      stable = 0;
+      alignedWindows.length = 0;
       if (++corrections > 10) return;
       const requestedDelay = output.delay.delayTime.value + delta;
       if (requestedDelay >= 0 && requestedDelay < 1) {
@@ -998,9 +1061,12 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
 
     const onMedia = ({ type }: Event) => {
       const track = label(p.getVideoData?.()?.video_id);
-      if (type === 'seeking' && !ownsSeek()) {
-        stop('external seek');
-        return;
+      if (type === 'seeking') {
+        if (!pendingSeek || pendingSeek.sawSeeking || !ownsSeek()) {
+          stop('external seek');
+          return;
+        }
+        pendingSeek.sawSeeking = true;
       }
       if (type === 'ratechange' && video.playbackRate !== 1) {
         stop('playback rate changed');
@@ -1044,6 +1110,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       if (terminal) return;
       terminal = true;
       pendingSeek = undefined;
+      mediaTimeWatch?.restore();
       if (!handoffCompleted) {
         state.fallbacks++;
         add('fallback', { reason });
