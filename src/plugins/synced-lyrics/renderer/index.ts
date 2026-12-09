@@ -1,3 +1,4 @@
+import { getSongInfo } from '@/providers/song-info-front';
 import { createRenderer } from '@/utils';
 import { waitForElement } from '@/utils/wait-for-element';
 
@@ -83,6 +84,11 @@ export const renderer = createRenderer<
     ctx.ipc.on('peard:update-song-info', (info: SongInfo) => {
       fetchLyrics(info);
     });
+
+    // The first song's info can arrive while the plugin is still starting
+    // (before the listener above exists), so catch up with it
+    const current = getSongInfo();
+    if (current.videoId) fetchLyrics(current);
   },
 
   stop() {
