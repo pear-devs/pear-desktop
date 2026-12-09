@@ -911,6 +911,14 @@
           "tooltip": "Convert Chinese character to Traditional or Simplified"
         }
       },
+      "lyrics-language": {
+        "auto": "Auto",
+        "chinese": "Chinese",
+        "japanese": "Japanese",
+        "korean": "Korean",
+        "romanized": "Romanized",
+        "tooltip": "Preferred language for this song"
+      },
       "name": "Synced Lyrics",
       "refetch-btn": {
         "fetching": "Fetching...",

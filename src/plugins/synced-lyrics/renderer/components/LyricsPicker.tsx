@@ -5,6 +5,7 @@ import { IconChevronRight } from '@mdui/icons/chevron-right.js';
 import { IconError } from '@mdui/icons/error.js';
 import { IconStarBorder } from '@mdui/icons/star-border.js';
 import { IconStar } from '@mdui/icons/star.js';
+import { IconTranslate } from '@mdui/icons/translate.js';
 import { IconWarning } from '@mdui/icons/warning.js';
 import {
   createEffect,
@@ -13,6 +14,7 @@ import {
   For,
   Index,
   Match,
+  type JSX,
   onCleanup,
   onMount,
   runWithOwner,
@@ -20,10 +22,19 @@ import {
   Show,
   Switch,
 } from 'solid-js';
+import { Portal } from 'solid-js/web';
 import * as z from 'zod';
 
+import { t } from '@/i18n';
+import { getSongInfo } from '@/providers/song-info-front';
 import { LitElementWrapper } from '@/solit';
 
+import {
+  getPreferredLanguage,
+  type LyricsLanguage,
+  lyricsLanguages,
+  setPreferredLanguage,
+} from '../../lyrics-language';
 import {
   type ProviderName,
   ProviderNames,
@@ -34,7 +45,13 @@ import {
 import { _ytAPI } from '../index';
 import { reactiveOwner } from '../reactive-root';
 import { config } from '../renderer';
-import { currentLyrics, lyricsStore, setLyricsStore } from '../store';
+import {
+  currentLyrics,
+  lyricsStore,
+  retrySearch,
+  setLyricsStore,
+  setPickerMenuOpen,
+} from '../store';
 
 import type { PlayerAPIEvents } from '@/types/player-api-events';
 
@@ -111,6 +128,146 @@ export const LyricsPicker = (props: {
       setStarredProvider(null);
     }
   });
+
+  const [preferredLanguage, setPreferredLanguageSignal] =
+    createSignal<LyricsLanguage | null>(null);
+  createEffect(() => {
+    const id = videoId();
+    setPreferredLanguageSignal(id ? getPreferredLanguage(id) : null);
+  });
+
+  const lrcLibResult = () => lyricsStore.lyrics[ProviderNames.LRCLib].data;
+
+  // Only worth offering when LRCLib found lyrics in a CJK language
+  const showLanguageMenu = () =>
+    preferredLanguage() !== null ||
+    !!lrcLibResult()?.languages?.some((l) => l !== 'romanized');
+
+  const chooseLanguage = (language: LyricsLanguage | null) => {
+    const id = videoId();
+    if (id === null || language === preferredLanguage()) return;
+
+    setPreferredLanguage(id, language);
+    setPreferredLanguageSignal(language);
+
+    setHasManuallySwitchedProvider(true);
+    setLyricsStore('provider', ProviderNames.LRCLib);
+    retrySearch(ProviderNames.LRCLib, getSongInfo());
+  };
+
+  // The picker clips and transforms its content, so the menu is rendered on
+  // the body, positioned under the button (and kept there while the lyrics
+  // scroll, since the picker is sticky)
+  const [languageMenuAt, setLanguageMenuAt] = createSignal<{
+    top: number;
+    left: number;
+  } | null>(null);
+
+  let languageButton: HTMLElement | null = null;
+  const placeLanguageMenu = () => {
+    if (!languageButton?.isConnected) {
+      setLanguageMenuAt(null);
+      return;
+    }
+
+    const rect = languageButton.getBoundingClientRect();
+    setLanguageMenuAt({ top: rect.bottom + 4, left: rect.left + rect.width / 2 });
+  };
+
+  const toggleLanguageMenu = (button: HTMLElement) => {
+    if (languageMenuAt()) {
+      setLanguageMenuAt(null);
+      return;
+    }
+
+    languageButton = button;
+    placeLanguageMenu();
+  };
+
+  const closeLanguageMenu = () => setLanguageMenuAt(null);
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') closeLanguageMenu();
+  };
+
+  createEffect(() => {
+    if (!languageMenuAt()) return;
+
+    // Deferred so the click that opened the menu doesn't close it
+    const timer = setTimeout(() => {
+      document.addEventListener('click', closeLanguageMenu);
+      document.addEventListener('keydown', onKeyDown);
+      window.addEventListener('resize', placeLanguageMenu);
+      document.addEventListener('scroll', placeLanguageMenu, true);
+    });
+
+    onCleanup(() => {
+      clearTimeout(timer);
+      document.removeEventListener('click', closeLanguageMenu);
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', placeLanguageMenu);
+      document.removeEventListener('scroll', placeLanguageMenu, true);
+    });
+  });
+
+  createEffect(() => setPickerMenuOpen(languageMenuAt() !== null));
+  onCleanup(() => setPickerMenuOpen(false));
+
+  // Close it when the song changes
+  createEffect(() => {
+    videoId();
+    closeLanguageMenu();
+  });
+
+  const LanguageMenu = (): JSX.Element => (
+    <Show when={languageMenuAt()}>
+      {(at) => (
+        <Portal mount={document.body}>
+          <mdui-menu
+            selects="single"
+            style={{
+              'position': 'fixed',
+              'top': `${at().top}px`,
+              'left': `${at().left}px`,
+              'transform': 'translateX(-50%)',
+              'z-index': '2200',
+            }}
+            value={preferredLanguage() ?? 'auto'}
+          >
+            <mdui-menu-item
+              end-text={
+                preferredLanguage() === null && lrcLibResult()?.language
+                  ? languageLabel(lrcLibResult()!.language!)
+                  : undefined
+              }
+              onClick={() => {
+                closeLanguageMenu();
+                chooseLanguage(null);
+              }}
+              value="auto"
+            >
+              {t('plugins.synced-lyrics.lyrics-language.auto')}
+            </mdui-menu-item>
+            <For each={lyricsLanguages}>
+              {(language) => (
+                <mdui-menu-item
+                  onClick={() => {
+                    closeLanguageMenu();
+                    chooseLanguage(language);
+                  }}
+                  value={language}
+                >
+                  {languageLabel(language)}
+                </mdui-menu-item>
+              )}
+            </For>
+          </mdui-menu>
+        </Portal>
+      )}
+    </Show>
+  );
+
+  const languageLabel = (language: LyricsLanguage) =>
+    t(`plugins.synced-lyrics.lyrics-language.${language}`);
 
   const toggleStar = () => {
     const id = videoId();
@@ -190,6 +347,7 @@ export const LyricsPicker = (props: {
 
   return (
     <div class="lyrics-picker" ref={props.setStickRef}>
+      <LanguageMenu />
       <div class="lyrics-picker-left">
         <mdui-button-icon>
           <LitElementWrapper
@@ -263,6 +421,24 @@ export const LyricsPicker = (props: {
                   class="description ytmusic-description-shelf-renderer"
                   text={{ runs: [{ text: provider() }] }}
                 />
+                <Show
+                  when={
+                    provider() === ProviderNames.LRCLib && showLanguageMenu()
+                  }
+                >
+                  <mdui-tooltip
+                    content={t('plugins.synced-lyrics.lyrics-language.tooltip')}
+                  >
+                    <mdui-button-icon
+                      onClick={(e: MouseEvent) =>
+                        toggleLanguageMenu(e.currentTarget as HTMLElement)
+                      }
+                      tabindex={-1}
+                    >
+                      <LitElementWrapper elementClass={IconTranslate} />
+                    </mdui-button-icon>
+                  </mdui-tooltip>
+                </Show>
                 <mdui-button-icon onClick={toggleStar} tabindex={-1}>
                   <Show
                     fallback={

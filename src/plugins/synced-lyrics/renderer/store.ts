@@ -1,4 +1,4 @@
-import { createMemo, runWithOwner } from 'solid-js';
+import { createMemo, createSignal, runWithOwner } from 'solid-js';
 import { createStore } from 'solid-js/store';
 
 import { getSongInfo } from '@/providers/song-info-front';
@@ -37,6 +37,9 @@ export const [lyricsStore, setLyricsStore] = createStore<LyricsStore>({
     return this.lyrics[this.provider];
   },
 });
+
+// While a menu of the picker is open, the picker must stay visible
+export const [pickerMenuOpen, setPickerMenuOpen] = createSignal(false);
 
 export const currentLyrics = runWithOwner(reactiveOwner, () =>
   createMemo(() => {
@@ -158,9 +161,13 @@ export const retrySearch = (provider: ProviderName, info: SongInfo) => {
     };
   });
 
+  const cached = searchCache.get(info.videoId)?.data[provider];
+  if (cached) Object.assign(cached, { state: 'fetching', data: null });
+
   providers[provider]
     .search(info)
     .then((res) => {
+      if (cached) Object.assign(cached, { state: 'done', data: res });
       setLyricsStore('lyrics', (old) => {
         return {
           ...old,
@@ -168,7 +175,8 @@ export const retrySearch = (provider: ProviderName, info: SongInfo) => {
         };
       });
     })
-    .catch((error) => {
+    .catch((error: Error) => {
+      if (cached) Object.assign(cached, { state: 'error', data: null, error });
       setLyricsStore('lyrics', (old) => {
         return {
           ...old,
