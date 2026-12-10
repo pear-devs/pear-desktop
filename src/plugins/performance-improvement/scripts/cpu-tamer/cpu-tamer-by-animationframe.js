@@ -53,20 +53,6 @@ export const injectCpuTamerByAnimationFrame = ((__CONTEXT__) => {
     };
   })();
 
-  const isGPUAccelerationAvailable = (() => {
-    // https://gist.github.com/cvan/042b2448fcecefafbb6a91469484cdf8
-    try {
-      const canvas = document.createElement('canvas');
-      return !!(canvas.getContext('webgl') || canvas.getContext('experimental-webgl'));
-    } catch (e) {
-      return false;
-    }
-  })();
-
-  if (!isGPUAccelerationAvailable) {
-    throw new Error('Your browser does not support GPU Acceleration. CPU Tamer by AnimationFrame is skipped.');
-  }
-
   const timeupdateDT = (() => {
 
     window.__j6YiAc__ = 1;
