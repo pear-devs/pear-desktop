@@ -1,4 +1,15 @@
 {
+  "common": {
+    "console": {
+      "plugins": {
+        "execute-failed": "ಬೆಣೆಗೆ {{pluginName}}::{{contextName}} ಎಸಗಲು ಸೋತಿತು",
+        "executed-at-ms": "ಬೆಣೆಗೆ {{pluginName}}::{{contextName}} {{ms}}ms ಅಲ್ಲಿ ಎಸಗಿತು",
+        "initialize-failed": "ಬೆಣೆಗೆ \"{{pluginName}}\" ಅನ್ನು ಹುಟ್ಟುಹಾಕಲು ಸೋತಿತು",
+        "load-all": "ಎಲ್ಲಾ ಬೆಣಿಗೆಗಳನ್ನು ಇಲಿಸಲಾಗುತ್ತಿದೆ",
+        "load-failed": "ಬೆಣೆಗೆ \"{{pluginName}}\" ಅನ್ನು ಇಳಿಸಲು ಸೋತಿತು"
+      }
+    }
+  },
   "language": {
     "code": "kn",
     "local-name": "ಕನ್ನಡ",
