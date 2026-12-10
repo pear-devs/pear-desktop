@@ -497,6 +497,11 @@
         }
       }
     },
+    "do-not-track": {
+      "menu": {
+        "blocker": "Blokátor"
+      }
+    },
     "downloader": {
       "backend": {
         "dialog": {
@@ -835,6 +840,22 @@
         "not-found": "⚠️ Pro tuto skladbu nebyl nalezen žádný text."
       },
       "menu": {
+        "convert-chinese-character": {
+          "label": "Převést čínský znak",
+          "submenu": {
+            "disabled": {
+              "label": "Zakázáno",
+              "tooltip": "Zakázat převod čínských znaků"
+            },
+            "simplified-to-traditional": {
+              "tooltip": "Převést zjednodušenou čínštinu na tradiční čínštinu"
+            },
+            "traditional-to-simplified": {
+              "label": "Tradiční na zjednodušené",
+              "tooltip": "Převést tradiční čínštinu na zjednodušenou čínštinu"
+            }
+          }
+        },
         "default-text-string": {
           "label": "Výchozí znak mezi texty",
           "tooltip": "Vyberte výchozí znak pro mezeru mezi texty"
@@ -918,9 +939,11 @@
           "label": "Typ",
           "submenu": {
             "acrylic": "Akryl",
+            "content": "Obsah",
             "mica": "Mica",
             "none": "Žádné",
-            "tabbed": "Záložkovaný"
+            "tabbed": "Záložkovaný",
+            "window": "Okno"
           }
         }
       },
