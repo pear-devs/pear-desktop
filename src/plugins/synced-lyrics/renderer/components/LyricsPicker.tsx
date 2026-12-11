@@ -22,6 +22,7 @@ import {
 } from 'solid-js';
 import * as z from 'zod';
 
+import { t } from '@/i18n';
 import { LitElementWrapper } from '@/solit';
 
 import {
@@ -35,6 +36,7 @@ import { _ytAPI } from '../index';
 import { reactiveOwner } from '../reactive-root';
 import { config } from '../renderer';
 import { currentLyrics, lyricsStore, setLyricsStore } from '../store';
+import { translationBlocked } from '../translate';
 
 import type { PlayerAPIEvents } from '@/types/player-api-events';
 
@@ -291,6 +293,12 @@ export const LyricsPicker = (props: {
             )}
           </For>
         </ul>
+
+        <Show when={translationBlocked()}>
+          <div class="lyrics-translation-status">
+            {t('plugins.synced-lyrics.translation-paused')}
+          </div>
+        </Show>
       </div>
 
       <div class="lyrics-picker-left">
