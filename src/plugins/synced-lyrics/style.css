@@ -266,6 +266,49 @@ div:has(> .lyrics-picker) {
   font-size: 24px;
 }
 
+/* Preferred-language menu: black with white text, like the provider picker */
+.lyrics-language-menu {
+  --mdui-color-surface-container: 0, 0, 0;
+  --mdui-color-on-surface: 255, 255, 255;
+  --mdui-color-on-surface-variant: 170, 170, 170;
+  --mdui-color-primary: 255, 255, 255;
+  /* YouTube Music's root font size is 10px, so mdui's rem sizes come out tiny */
+  --mdui-typescale-label-large-size: 14px;
+  --mdui-typescale-label-large-weight: 400;
+  --mdui-typescale-label-large-tracking: normal;
+  --mdui-typescale-label-large-line-height: 20px;
+  --mdui-shape-corner-extra-small: 8px;
+
+  min-width: 160px;
+  padding-block: 6px;
+  border: 1px solid hsla(0, 0%, 100%, 0.1);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.6);
+  font-family: var(--ytmusic-font-family, Roboto, 'Noto Naskh Arabic UI', Arial, sans-serif);
+
+  & mdui-menu-item {
+    font-family: inherit;
+    transition: background-color 0.3s ease;
+
+    &:hover {
+      background-color: hsla(0, 0%, 100%, 0.1);
+    }
+
+    &[selected] {
+      background-color: hsla(0, 0%, 100%, 0.15);
+    }
+
+    &::part(container) {
+      height: 36px;
+      padding: 0 16px;
+    }
+
+    &::part(selected-icon) {
+      font-size: 18px;
+      margin-right: 12px;
+    }
+  }
+}
+
 .lyrics-picker mdui-icon-error,
 .lyrics-picker mdui-icon-check-circle,
 .lyrics-picker mdui-icon-warning {
