@@ -87,8 +87,6 @@ jobs:
         if: startsWith(matrix.os, 'ubuntu')
         run: |
           pnpm dist:linux
-          pnpm dist:linux:deb-arm64
-          pnpm dist:linux:rpm-arm64
 
       - name: Build on Windows
         if: startsWith(matrix.os, 'windows')
