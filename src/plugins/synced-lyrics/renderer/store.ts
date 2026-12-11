@@ -3,9 +3,11 @@ import { createStore } from 'solid-js/store';
 
 import { getSongInfo } from '@/providers/song-info-front';
 
+import { config } from './config';
 import { reactiveOwner } from './reactive-root';
 
 import {
+  getEnabledProviders,
   type ProviderName,
   providerNames,
   type ProviderState,
@@ -30,6 +32,26 @@ const initialData = () =>
     {} as LyricsStore['lyrics'],
   );
 
+const cloneProviderState = (state: ProviderState): ProviderState => ({
+  state: state.state,
+  data: state.data
+    ? {
+        ...state.data,
+        artists: [...state.data.artists],
+        lines: state.data.lines?.map((line) => ({ ...line })),
+      }
+    : null,
+  error: state.error,
+});
+
+const cloneSearchCacheData = (data: SearchCacheData): SearchCacheData => {
+  const cloned = {} as SearchCacheData;
+  for (const name of providerNames) {
+    cloned[name] = cloneProviderState(data[name]);
+  }
+  return cloned;
+};
+
 export const [lyricsStore, setLyricsStore] = createStore<LyricsStore>({
   provider: providerNames[0],
   lyrics: initialData(),
@@ -38,9 +60,20 @@ export const [lyricsStore, setLyricsStore] = createStore<LyricsStore>({
   },
 });
 
+export const activeProviderNames = runWithOwner(reactiveOwner, () =>
+  createMemo(() => getEnabledProviders(config())),
+)!;
+
 export const currentLyrics = runWithOwner(reactiveOwner, () =>
-  createMemo(() => {
+  createMemo((): ProviderState | null => {
+    const enabled = activeProviderNames();
+    if (enabled.length === 0) return null;
+
     const provider = lyricsStore.provider;
+    if (!enabled.includes(provider)) {
+      return lyricsStore.lyrics[enabled[0]];
+    }
+
     return lyricsStore.lyrics[provider];
   }),
 )!;
@@ -49,131 +82,133 @@ type VideoId = string;
 
 type SearchCacheData = Record<ProviderName, ProviderState>;
 interface SearchCache {
-  state: 'loading' | 'done';
+  fetched: Set<ProviderName>;
   data: SearchCacheData;
 }
 
 // TODO: Maybe use localStorage for the cache.
 const searchCache = new Map<VideoId, SearchCache>();
+let lastSongInfo: SongInfo | null = null;
+
 export const fetchLyrics = (info: SongInfo) => {
-  if (searchCache.has(info.videoId)) {
-    const cache = searchCache.get(info.videoId)!;
+  lastSongInfo = info;
 
-    if (cache.state === 'loading') {
-      setTimeout(() => {
-        fetchLyrics(info);
-      });
-      return;
-    }
+  const enabled = getEnabledProviders(config());
+  let cache = searchCache.get(info.videoId);
+  if (!cache) {
+    cache = {
+      fetched: new Set<ProviderName>(),
+      data: initialData(),
+    };
+    searchCache.set(info.videoId, cache);
+  }
 
-    if (getSongInfo().videoId === info.videoId) {
-      setLyricsStore('lyrics', () => {
-        // weird bug with solid-js
-        return JSON.parse(JSON.stringify(cache.data)) as typeof cache.data;
-      });
-    }
+  const providersToFetch = enabled.filter((name) => !cache.fetched.has(name));
 
+  for (const providerName of providersToFetch) {
+    cache.fetched.add(providerName);
+    cache.data[providerName] = { state: 'fetching', data: null, error: null };
+  }
+
+  if (getSongInfo().videoId === info.videoId) {
+    setLyricsStore('lyrics', () => cloneSearchCacheData(cache.data));
+  }
+
+  if (providersToFetch.length === 0) {
     return;
   }
 
-  const cache: SearchCache = {
-    state: 'loading',
-    data: initialData(),
-  };
-
-  searchCache.set(info.videoId, cache);
-  if (getSongInfo().videoId === info.videoId) {
-    setLyricsStore('lyrics', () => {
-      // weird bug with solid-js
-      return JSON.parse(JSON.stringify(cache.data)) as typeof cache.data;
-    });
-  }
-
-  const tasks: Promise<void>[] = [];
-
-  // prettier-ignore
-  for (
-    const [providerName, provider] of Object.entries(providers) as [
-    ProviderName,
-    LyricProvider,
-  ][]
-    ) {
+  for (const providerName of providersToFetch) {
+    const provider: LyricProvider = providers[providerName];
     const pCache = cache.data[providerName];
 
-    tasks.push(
-      provider
-        .search(info)
-        .then((res) => {
-          pCache.state = 'done';
-          pCache.data = res;
+    provider
+      .search(info)
+      .then((res) => {
+        pCache.state = 'done';
+        pCache.data = res;
+        pCache.error = null;
 
-          if (getSongInfo().videoId === info.videoId) {
-            setLyricsStore('lyrics', (old) => {
-              return {
-                ...old,
-                [providerName]: {
-                  state: 'done',
-                  data: res ? { ...res } : null,
-                  error: null,
-                },
-              };
-            });
-          }
-        })
-        .catch((error: Error) => {
-          pCache.state = 'error';
-          pCache.error = error;
+        if (getSongInfo().videoId === info.videoId) {
+          setLyricsStore('lyrics', (old) => ({
+            ...old,
+            [providerName]: cloneProviderState(pCache),
+          }));
+        }
+      })
+      .catch((error: Error) => {
+        pCache.state = 'error';
+        pCache.data = null;
+        pCache.error = error;
 
-          console.error(error);
+        console.error(error);
 
-          if (getSongInfo().videoId === info.videoId) {
-            setLyricsStore('lyrics', (old) => {
-              return {
-                ...old,
-                [providerName]: { state: 'error', error, data: null },
-              };
-            });
-          }
-        }),
-    );
+        if (getSongInfo().videoId === info.videoId) {
+          setLyricsStore('lyrics', (old) => ({
+            ...old,
+            [providerName]: cloneProviderState(pCache),
+          }));
+        }
+      });
   }
+};
 
-  Promise.allSettled(tasks).then(() => {
-    cache.state = 'done';
-    searchCache.set(info.videoId, cache);
-  });
+export const syncEnabledProviders = () => {
+  if (lastSongInfo) {
+    fetchLyrics(lastSongInfo);
+  }
 };
 
 export const retrySearch = (provider: ProviderName, info: SongInfo) => {
-  setLyricsStore('lyrics', (old) => {
-    const pCache = {
+  const cache = searchCache.get(info.videoId);
+  if (cache) {
+    cache.fetched.add(provider);
+    cache.data[provider] = { state: 'fetching', data: null, error: null };
+  }
+
+  setLyricsStore('lyrics', (old) => ({
+    ...old,
+    [provider]: {
       state: 'fetching',
       data: null,
       error: null,
-    };
-
-    return {
-      ...old,
-      [provider]: pCache,
-    };
-  });
+    },
+  }));
 
   providers[provider]
     .search(info)
     .then((res) => {
-      setLyricsStore('lyrics', (old) => {
-        return {
+      const nextState: ProviderState = {
+        state: 'done',
+        data: res,
+        error: null,
+      };
+      if (cache) {
+        cache.data[provider] = nextState;
+      }
+
+      if (getSongInfo().videoId === info.videoId) {
+        setLyricsStore('lyrics', (old) => ({
           ...old,
-          [provider]: { state: 'done', data: res, error: null },
-        };
-      });
+          [provider]: cloneProviderState(nextState),
+        }));
+      }
     })
-    .catch((error) => {
-      setLyricsStore('lyrics', (old) => {
-        return {
+    .catch((error: Error) => {
+      const nextState: ProviderState = {
+        state: 'error',
+        data: null,
+        error,
+      };
+      if (cache) {
+        cache.data[provider] = nextState;
+      }
+
+      if (getSongInfo().videoId === info.videoId) {
+        setLyricsStore('lyrics', (old) => ({
           ...old,
-          [provider]: { state: 'error', data: null, error },
-        };
-      });
+          [provider]: cloneProviderState(nextState),
+        }));
+      }
     });
 };
