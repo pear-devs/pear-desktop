@@ -144,6 +144,65 @@ test('only a completed handoff reports success and preserves the aligned delay',
   expect(await page.evaluate('harness.snapshot().gate')).toBe(1);
 });
 
+async function prepareInterlude() {
+  await prepareSwitch();
+  await page.evaluate(() => {
+    Object.assign(document.querySelector('#movie_player')!, {
+      getDuration: () => 13,
+    });
+    harness.model.clock += 0.3;
+  });
+  await expect
+    .poll(() => page.evaluate('harness.controller.status().event'))
+    .toBe('ready');
+  expect(await page.evaluate('harness.snapshot().delay')).toBe(0.2);
+}
+
+test('replacing the successor during interlude preload preserves the audible delay', async () => {
+  await prepareInterlude();
+  const result = await page.evaluate(() => {
+    harness.model.order = ['A', 'B', 'D'];
+    harness.end();
+    return harness.snapshot();
+  });
+  expect(result.status).toMatchObject({ reason: 'next item changed' });
+  expect(result.delay).toBe(0.2);
+  expect(result.gate).toBe(1);
+  expect(result.prefixes).toHaveLength(1);
+});
+
+test('a paused seek during interlude preload keeps the selection muted until resume', async () => {
+  await prepareInterlude();
+  const paused = await page.evaluate(() => {
+    harness.model.playerState = 2;
+    harness.video.currentTime = 106;
+    harness.video.dispatchEvent(new Event('seeking'));
+    harness.finishSeek();
+    return harness.snapshot();
+  });
+  expect(paused.status).toMatchObject({ reason: 'external seek' });
+  expect(paused.gate).toBe(0);
+  const resumed = await page.evaluate(() => {
+    harness.model.playerState = 1;
+    harness.video.dispatchEvent(new Event('playing'));
+    return harness.snapshot();
+  });
+  expect(resumed.gate).toBe(1);
+  expect(resumed.mediaTime).toBe(106);
+});
+
+test('an explicit player pause at the interlude end prevents a new bridge', async () => {
+  await prepareInterlude();
+  const paused = await page.evaluate(() => {
+    harness.model.playerState = 2;
+    harness.model.ended = true;
+    harness.end();
+    return harness.snapshot();
+  });
+  expect(paused.prefixes).toHaveLength(1);
+  expect(paused.status).toMatchObject({ active: false, reason: 'paused' });
+});
+
 for (const [duration, minimum] of [
   [13, 2],
   [42, 2],
