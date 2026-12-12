@@ -172,23 +172,28 @@ const ensureMseHook = () => {
       data: BufferSource,
     ): void {
       const rec = sbToRecord.get(this);
-      if (rec && data) {
-        const view =
-          data instanceof ArrayBuffer
-            ? new Uint8Array(data)
+      const snapshot =
+        rec && data
+          ? data instanceof ArrayBuffer
+            ? new Uint8Array(data).slice()
             : ArrayBuffer.isView(data)
-              ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
-              : null;
-        if (
-          view &&
-          view.byteLength > 0 &&
-          rec.totalBytes + view.byteLength <= MAX_CAPTURE_BYTES
-        ) {
-          rec.chunks.push({ type: 'buffer', data: view.slice() });
-          rec.totalBytes += view.byteLength;
-        }
-      }
+              ? new Uint8Array(
+                  data.buffer,
+                  data.byteOffset,
+                  data.byteLength,
+                ).slice()
+              : null
+          : null;
       origAppendBuffer.call(this, data);
+      if (
+        rec &&
+        snapshot &&
+        snapshot.byteLength > 0 &&
+        rec.totalBytes + snapshot.byteLength <= MAX_CAPTURE_BYTES
+      ) {
+        rec.chunks.push({ type: 'buffer', data: snapshot });
+        rec.totalBytes += snapshot.byteLength;
+      }
     };
   }
 
@@ -503,12 +508,24 @@ export default createPlugin<
       let pendingIn = false;
       let waitingNewTrack = false;
       let handoffFromId: string | null = null;
-      let handoffMuting = false;
+      let handoffMutingSeq: number | null = null;
+      let handoffBlendVid: HTMLVideoElement | null = null;
+      let handoffBlendVol = 0;
       let internalWrite = false;
       let savedVol: number | null = null;
       let autoId: string | null = null;
       let seq = 0;
+      let inSeq = 0;
       let boundVid: HTMLVideoElement | null = null;
+
+      const isHandoffMuting = () => handoffMutingSeq !== null;
+      const clearHandoffMutingIfOwned = (ownerSeq: number) => {
+        if (handoffMutingSeq === ownerSeq) {
+          handoffMutingSeq = null;
+          handoffBlendVid = null;
+          handoffBlendVol = 0;
+        }
+      };
 
       const guardedVideos = new WeakSet<HTMLVideoElement>();
 
@@ -548,7 +565,7 @@ export default createPlugin<
         if (
           !fadingIn &&
           !pendingIn &&
-          !handoffMuting &&
+          !isHandoffMuting() &&
           vid &&
           vid.volume > 0
         ) {
@@ -624,13 +641,23 @@ export default createPlugin<
             ? queueObj.automixItems
             : []),
         ];
-        const items = rawItems
-          .map(unwrapQueueItem)
-          .filter((x): x is QueueVideoRenderer => Boolean(x?.videoId));
-        const idx =
+        const rawIdx =
           typeof queueObj.selectedItemIndex === 'number'
             ? queueObj.selectedItemIndex
-            : items.findIndex((x) => x.selected);
+            : -1;
+        const items: QueueVideoRenderer[] = [];
+        let mappedIdx = -1;
+        for (let i = 0; i < rawItems.length; i++) {
+          const item = unwrapQueueItem(rawItems[i]);
+          if (item?.videoId) {
+            if (i === rawIdx) {
+              mappedIdx = items.length;
+            }
+            items.push(item);
+          }
+        }
+        const idx =
+          mappedIdx >= 0 ? mappedIdx : items.findIndex((x) => x.selected);
         return {
           items,
           idx,
@@ -824,10 +851,20 @@ export default createPlugin<
         rec: MseRecord,
         seekTime: number,
         vol: number,
+        onFail?: () => void,
       ) => {
         const mySeq = ++seq;
         stopOut();
+        let failed = false;
+        const fail = () => {
+          if (failed) {
+            return;
+          }
+          failed = true;
+          onFail?.();
+        };
         if (!rec.chunks.length || vol <= 0) {
+          fail();
           return;
         }
 
@@ -845,6 +882,7 @@ export default createPlugin<
         audio.src = url;
 
         let started = false;
+        let playStarted = false;
         const tryPlay = () => {
           if (started || mySeq !== seq || outEl !== audio) {
             return;
@@ -858,11 +896,13 @@ export default createPlugin<
             audio
               .play()
               .then(() => {
+                playStarted = true;
                 beginFadeOut(audio, vol, mySeq);
               })
               .catch(() => {
                 if (mySeq === seq && outEl === audio) {
                   stopOut();
+                  fail();
                 }
               });
           }
@@ -889,10 +929,12 @@ export default createPlugin<
               tryPlay();
               if (!started && mySeq === seq && outEl === audio) {
                 stopOut();
+                fail();
               }
             } catch {
               if (mySeq === seq && outEl === audio) {
                 stopOut();
+                fail();
               }
             }
           },
@@ -914,6 +956,9 @@ export default createPlugin<
           () => {
             if (mySeq === seq && outEl === audio) {
               stopOut();
+              if (!playStarted) {
+                fail();
+              }
             }
           },
           { once: true },
@@ -1001,7 +1046,7 @@ export default createPlugin<
           isNearEnd();
 
         const abortHandoff = () => {
-          handoffMuting = false;
+          clearHandoffMutingIfOwned(mySeq);
           releaseOwnOut();
           restoreVideoVolume();
           if (
@@ -1099,7 +1144,9 @@ export default createPlugin<
 
           stopIn();
           clearFallbackTimer();
-          handoffMuting = true;
+          handoffMutingSeq = mySeq;
+          handoffBlendVid = vid;
+          handoffBlendVol = vol;
 
           await new Promise<void>((resolve) => {
             const t0 = Date.now();
@@ -1123,7 +1170,7 @@ export default createPlugin<
             }, 16);
           });
 
-          handoffMuting = false;
+          clearHandoffMutingIfOwned(mySeq);
 
           if (!isHandoffValid()) {
             abortHandoff();
@@ -1135,9 +1182,8 @@ export default createPlugin<
             const currentAlb = curAlbum ?? getAlbumForId(fromId, true);
             const nextInfo = getNextInfo();
             if (
-              currentAlb &&
-              nextInfo?.album &&
-              currentAlb === nextInfo.album
+              !nextInfo ||
+              (currentAlb && nextInfo.album && currentAlb === nextInfo.album)
             ) {
               releaseOwnOut();
               restoreVideoVolume();
@@ -1145,6 +1191,7 @@ export default createPlugin<
             }
           }
 
+          inSeq++;
           pendingIn = true;
           waitingNewTrack = true;
           handoffFromId = fromId;
@@ -1171,7 +1218,7 @@ export default createPlugin<
 
           clickNext();
         } catch {
-          handoffMuting = false;
+          clearHandoffMutingIfOwned(mySeq);
           releaseOwnOut();
           restoreVideoVolume();
         }
@@ -1241,6 +1288,17 @@ export default createPlugin<
         waitingNewTrack = false;
 
         const cfg = getConfig();
+        const hadActiveBlend =
+          handoffMutingSeq !== null && handoffBlendVid === vid;
+        const activeBlendVol = hadActiveBlend
+          ? typeof savedVol === 'number' && savedVol > 0
+            ? savedVol
+            : handoffBlendVol
+          : 0;
+        handoffMutingSeq = null;
+        handoffBlendVid = null;
+        handoffBlendVol = 0;
+
         const vol = getVolume(vid);
         const skipCrossfade =
           Boolean(cfg?.disableOnSkip) ||
@@ -1252,13 +1310,17 @@ export default createPlugin<
           );
 
         if (prevId && skipCrossfade) {
-          handoffMuting = false;
+          inSeq++;
           pendingIn = false;
           clearFallbackTimer();
           stopIn();
           stopOut();
-          if (vid && vol > 0 && vid.volume === 0) {
-            setVideoVolume(vid, vol);
+          if (vid) {
+            if (hadActiveBlend && activeBlendVol > 0) {
+              setVideoVolume(vid, activeBlendVol);
+            } else if (vol > 0 && vid.volume === 0) {
+              setVideoVolume(vid, vol);
+            }
           }
         } else if (prevId) {
           const rec = findRecord(oldUrl);
@@ -1271,6 +1333,7 @@ export default createPlugin<
                   : Math.min(0.6, (Date.now() - lastTimeTs) / 1000));
 
           if (rec && rec.chunks.length > 0 && vol > 0) {
+            const myInSeq = ++inSeq;
             if (vid) {
               stopIn();
               clearFallbackTimer();
@@ -1280,13 +1343,34 @@ export default createPlugin<
                 if (pendingIn) {
                   pendingIn = false;
                   const currentVid = getVideo();
-                  if (currentVid && currentVid.volume === 0 && vol > 0) {
-                    setVideoVolume(currentVid, vol);
+                  if (currentVid && currentVid.volume === 0) {
+                    const restoreVol =
+                      typeof savedVol === 'number' && savedVol > 0
+                        ? savedVol
+                        : vol;
+                    if (restoreVol > 0) {
+                      setVideoVolume(currentVid, restoreVol);
+                    }
                   }
                 }
               }, 5000);
             }
-            startOutImmediate(rec, seekTime, vol);
+            startOutImmediate(rec, seekTime, vol, () => {
+              if (myInSeq !== inSeq) {
+                return;
+              }
+              pendingIn = false;
+              clearFallbackTimer();
+              stopIn();
+              const currentVid = getVideo();
+              const restoreVol =
+                typeof savedVol === 'number' && savedVol > 0 ? savedVol : vol;
+              if (currentVid && restoreVol > 0) {
+                setVideoVolume(currentVid, restoreVol);
+              }
+            });
+          } else if (hadActiveBlend && vid && activeBlendVol > 0) {
+            setVideoVolume(vid, activeBlendVol);
           }
         }
 
@@ -1320,7 +1404,7 @@ export default createPlugin<
               if (typeof val === 'number' && !Number.isNaN(val) && val > 0) {
                 savedVol = val;
               }
-              if (pendingIn || fadingIn || handoffMuting) {
+              if (pendingIn || fadingIn || isHandoffMuting()) {
                 if (pendingIn) {
                   rawVolumeSet(this, 0);
                 }
@@ -1336,7 +1420,7 @@ export default createPlugin<
             setVideoVolume(vid, 0);
             return;
           }
-          if (!fadingIn && !pendingIn && !handoffMuting && vid.volume > 0) {
+          if (!fadingIn && !pendingIn && !isHandoffMuting() && vid.volume > 0) {
             savedVol = vid.volume;
           }
         });
@@ -1386,9 +1470,10 @@ export default createPlugin<
                 const nextInfo = getNextInfo();
                 if (
                   cfg?.disableSameAlbum &&
-                  currentAlb &&
-                  nextInfo?.album &&
-                  currentAlb === nextInfo.album
+                  (!nextInfo ||
+                    (currentAlb &&
+                      nextInfo.album &&
+                      currentAlb === nextInfo.album))
                 ) {
                   autoId = curId;
                 } else {
