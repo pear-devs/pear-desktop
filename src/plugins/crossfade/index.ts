@@ -1295,11 +1295,10 @@ export default createPlugin<
             ? savedVol
             : handoffBlendVol
           : 0;
+        const vol = getVolume(vid);
         handoffMutingSeq = null;
         handoffBlendVid = null;
         handoffBlendVol = 0;
-
-        const vol = getVolume(vid);
         const skipCrossfade =
           Boolean(cfg?.disableOnSkip) ||
           Boolean(
