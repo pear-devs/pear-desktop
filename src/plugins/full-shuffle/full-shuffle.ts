@@ -1,0 +1,430 @@
+import {
+  indexOfEntry,
+  isFinitePlaylist,
+  type NextResponse,
+  type ParsedPanel,
+  parseContinuation,
+  parseWatchNext,
+  playingIndex,
+  videoIdOf,
+  withoutDuplicates,
+} from './queue-tools';
+
+import type { MusicPlayer } from '@/types/music-player';
+import type { MusicPlayerAppElement } from '@/types/music-player-app-element';
+import type { QueueElement, Store } from '@/types/queue';
+
+export type FullShufflePluginConfig = {
+  enabled: boolean;
+  loadWholePlaylist: boolean;
+  keepShuffle: boolean;
+  /** Last shuffle state the user picked. */
+  shuffleWanted: boolean;
+  maxTracks: number;
+};
+
+type SavedConfig = Partial<Omit<FullShufflePluginConfig, 'enabled'>>;
+type Action = Parameters<Store['dispatch']>[0];
+
+export type Page = {
+  queueElement: () => QueueElement | null;
+  app: () => MusicPlayerAppElement | null;
+  log: (...args: unknown[]) => void;
+  musicTogetherSession: () => boolean;
+  /** Calls the listener when a session starts or ends; returns an unwatch. */
+  watchSession: (listener: () => void) => () => void;
+  fetchTimeoutMs: number;
+};
+
+export const DEFAULT_FETCH_TIMEOUT_MS = 20_000;
+// The server sends about 49 tracks per batch; 40 leaves room for short ones.
+const MIN_TRACKS_PER_BATCH = 40;
+// Extra batches allowed for pages with few or no new tracks.
+const EXTRA_BATCHES = 10;
+const SHUFFLE_PARAMS = 'wAEB8gECKAE=';
+
+type RebuildResult = 'rebuilt' | 'failed' | 'superseded';
+
+const withTimeout = <T>(promise: Promise<T>, ms: number) =>
+  new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`timed out after ${ms} ms`)),
+      ms,
+    );
+    promise.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+
+export class FullShuffle {
+  private queueEl: QueueElement | null = null;
+  private store: Store | null = null;
+  private originalDispatch: Store['dispatch'] | null = null;
+  private dispatchHook: Store['dispatch'] | null = null;
+  private originalShuffle: (() => unknown) | null = null;
+  private shuffleHook: (() => unknown) | null = null;
+  private shuffleWasOwnProperty = false;
+  private detached = false;
+  private hookedDuringSession = false;
+  private unwatchSession: (() => void) | null = null;
+  /** Bumped by each rebuild; an older rebuild that is still pending yields. */
+  private rebuildRequest = 0;
+  private inFlight: { continuation: string; generation: number } | undefined;
+
+  /** Bumped whenever the queue is replaced; stale async work checks it. */
+  private generation = 0;
+  private ownDispatch = false;
+  private loadingGeneration = -1;
+
+  constructor(
+    private config: FullShufflePluginConfig,
+    private readonly api: MusicPlayer,
+    private readonly persistConfig: (conf: SavedConfig) => void,
+    private readonly page: Page,
+  ) {}
+
+  setConfig(config: FullShufflePluginConfig) {
+    this.config = config;
+  }
+
+  private saveConfig(conf: SavedConfig) {
+    this.config = { ...this.config, ...conf };
+    this.persistConfig(conf);
+  }
+
+  attach() {
+    this.queueEl = this.page.queueElement();
+    const store = this.queueEl?.queue.store.store;
+    if (!store) {
+      this.page.log('queue not found, plugin inactive');
+      return;
+    }
+    this.store = store;
+
+    this.originalDispatch = store.dispatch;
+    this.dispatchHook = (action) => this.onDispatch(action);
+    store.dispatch = this.dispatchHook;
+    this.hookedDuringSession = this.page.musicTogetherSession();
+    this.unwatchSession = this.page.watchSession(this.onSessionChange);
+
+    const queue = this.queueEl!.queue;
+    this.originalShuffle = queue.shuffle;
+    this.shuffleWasOwnProperty = Object.hasOwn(queue, 'shuffle');
+    this.shuffleHook = () => this.toggleShuffle();
+    queue.shuffle = this.shuffleHook;
+
+    if (!this.state.isGenerating) {
+      this.afterQueueGenerated().catch(this.page.log);
+    }
+  }
+
+  detach() {
+    if (this.detached || !this.store || !this.queueEl) return;
+    this.detached = true;
+    this.unwatchSession?.();
+    this.unwatchSession = null;
+    const queue = this.queueEl.queue;
+
+    // If another plugin (Music Together) wrapped ours, leave our hooks in its
+    // chain as pass-throughs instead of removing its hook.
+    if (this.store.dispatch === this.dispatchHook) {
+      this.store.dispatch = this.originalDispatch!;
+    }
+    if (queue.shuffle === this.shuffleHook) {
+      if (this.shuffleWasOwnProperty) {
+        queue.shuffle = this.originalShuffle!;
+      } else {
+        delete (queue as Partial<typeof queue>).shuffle;
+      }
+    }
+
+    // Give a batch still being fetched back to the player.
+    if (this.inFlight?.generation === this.generation && !queue.continuation) {
+      queue.continuation = this.inFlight.continuation;
+    }
+    this.inFlight = undefined;
+    this.generation++;
+  }
+
+  // A session that was running when we attached restores the dispatch it
+  // found when it ends, which drops our hook; put it back.
+  private readonly onSessionChange = () => {
+    if (this.detached || !this.store || this.page.musicTogetherSession()) return;
+    if (!this.hookedDuringSession) return;
+    this.hookedDuringSession = false;
+    if (this.store.dispatch !== this.dispatchHook) {
+      this.originalDispatch = this.store.dispatch;
+      this.store.dispatch = this.dispatchHook!;
+    }
+    this.loadRest().catch(this.page.log);
+  };
+
+  private get state() {
+    return this.store!.getState().queue;
+  }
+
+  /** Music Together owns the queue during a session; stay out of its way. */
+  private isActive() {
+    return (
+      !this.detached &&
+      this.store?.dispatch === this.dispatchHook &&
+      !this.page.musicTogetherSession()
+    );
+  }
+
+  /**
+   * The player's own shuffle restarts playback on the new queue's first song;
+   * this keeps the playing song and builds the queue around it.
+   */
+  private async toggleShuffle() {
+    const queue = this.queueEl!.queue;
+    const nativeToggle = () => this.originalShuffle!.call(queue);
+    if (this.detached) return nativeToggle();
+
+    const enable = !this.state.shuffleEnabled;
+    // Remember the choice even for radio / mixes, which the player handles.
+    if (this.config.keepShuffle) this.saveConfig({ shuffleWanted: enable });
+    if (!this.isActive() || !isFinitePlaylist(this.api.getPlaylistId())) {
+      return nativeToggle();
+    }
+
+    this.dispatch({ type: 'SET_SHUFFLE_ENABLED', payload: enable });
+
+    let result: RebuildResult = 'failed';
+    try {
+      result = await this.rebuildAroundCurrent(enable);
+    } catch (error) {
+      this.page.log('shuffle toggle failed', error);
+    }
+    if (result !== 'failed' || !this.isActive()) return undefined;
+    this.dispatch({ type: 'SET_SHUFFLE_ENABLED', payload: !enable });
+    return nativeToggle();
+  }
+
+  private dispatch(action: Action) {
+    this.ownDispatch = true;
+    try {
+      this.queueEl!.dispatch(action);
+    } finally {
+      this.ownDispatch = false;
+    }
+  }
+
+  private onDispatch(action: Action) {
+    const forward = this.originalDispatch!;
+    if (this.detached || this.ownDispatch) return forward(action);
+
+    switch (action.type) {
+      case 'SET_IS_GENERATING': {
+        const generating = !!action.payload;
+        if (generating) this.generation++;
+        const result = forward(action);
+        if (!generating) {
+          setTimeout(() => this.afterQueueGenerated().catch(this.page.log));
+        }
+        return result;
+      }
+
+      case 'CLEAR':
+        this.generation++;
+        return forward(action);
+
+      default:
+        return forward(action);
+    }
+  }
+
+  private async afterQueueGenerated() {
+    if (!this.isActive()) return;
+    const { shuffleEnabled } = this.state;
+
+    if (shuffleEnabled) {
+      // "Shuffle play": the server already shuffled the whole playlist.
+      if (this.config.keepShuffle && !this.config.shuffleWanted) {
+        this.saveConfig({ shuffleWanted: true });
+      }
+      return this.loadRest();
+    }
+
+    if (
+      this.config.keepShuffle &&
+      this.config.shuffleWanted &&
+      isFinitePlaylist(this.api.getPlaylistId())
+    ) {
+      if ((await this.rebuildAroundCurrent(true)) !== 'failed') return;
+    }
+
+    return this.loadRest();
+  }
+
+  private fetchNext(app: MusicPlayerAppElement, data: object) {
+    return withTimeout(
+      app.networkManager.fetch<NextResponse, object>('/next', data),
+      this.page.fetchTimeoutMs,
+    );
+  }
+
+  private async rebuildAroundCurrent(shuffle: boolean): Promise<RebuildResult> {
+    const playlistId = this.api.getPlaylistId();
+    const playingId = this.api.getVideoData()?.video_id;
+    const app = this.page.app();
+    if (!isFinitePlaylist(playlistId) || !playingId || !app) return 'failed';
+
+    // Reusing the queue's own entry keeps playback going; a fresh copy from
+    // the server would restart the song.
+    const current = this.state.items[playingIndex(this.state.items, playingId)];
+    const videoId = videoIdOf(current);
+    if (!videoId) return 'failed';
+
+    const generation = this.generation;
+    const request = ++this.rebuildRequest;
+    const superseded = () =>
+      generation !== this.generation || request !== this.rebuildRequest;
+    let parsed: ParsedPanel;
+    try {
+      const shuffleParams =
+        this.state.shuffleEndpoints?.defaultServiceEndpoint
+          ?.watchPlaylistEndpoint?.params;
+      parsed = parseWatchNext(
+        await this.fetchNext(app, {
+          playlistId,
+          videoId,
+          ...(shuffle
+            ? { params: decodeURIComponent(shuffleParams ?? SHUFFLE_PARAMS) }
+            : {}),
+        }),
+      );
+    } catch (error) {
+      if (superseded()) return 'superseded';
+      this.page.log('could not rebuild queue', error);
+      return 'failed';
+    }
+
+    if (superseded() || !this.isActive()) return 'superseded';
+
+    const index = indexOfEntry(parsed.items, current, videoId);
+    if (
+      index < 0 ||
+      !this.state.items.includes(current) ||
+      this.api.getVideoData()?.video_id !== playingId
+    ) {
+      return 'failed';
+    }
+    const queueItems = [...parsed.items];
+    queueItems[index] = current;
+
+    this.generation++;
+    if (shuffle !== this.state.shuffleEnabled) {
+      this.dispatch({ type: 'SET_SHUFFLE_ENABLED', payload: shuffle });
+    }
+    this.dispatch({
+      type: 'RESET_SHUFFLE_ITEMS',
+      payload: { currentItem: current, queueItems },
+    });
+    this.queueEl!.queue.continuation = parsed.continuation;
+    this.page.log(
+      `queue rebuilt around current song (${shuffle ? 'shuffled' : 'in order'})`,
+    );
+
+    await this.loadRest();
+    return 'rebuilt';
+  }
+
+  private async loadRest() {
+    if (!this.config.loadWholePlaylist || !this.isActive()) return;
+    const generation = this.generation;
+    if (this.loadingGeneration === generation) return;
+    if (!isFinitePlaylist(this.api.getPlaylistId())) return;
+
+    const app = this.page.app();
+    const queue = this.queueEl!.queue;
+    if (!app) return;
+
+    this.loadingGeneration = generation;
+    const sameQueue = () => generation === this.generation;
+    const seen = new Set<string>();
+    let loaded = 0;
+    const maxFetches =
+      Math.ceil(this.config.maxTracks / MIN_TRACKS_PER_BATCH) + EXTRA_BATCHES;
+    let fetches = 0;
+    try {
+      while (
+        sameQueue() &&
+        this.isActive() &&
+        this.config.loadWholePlaylist &&
+        queue.continuation &&
+        this.state.items.length < this.config.maxTracks
+      ) {
+        if (++fetches > maxFetches) {
+          this.page.log(`gave up after ${maxFetches} batches`);
+          break;
+        }
+        const continuation = queue.continuation;
+        seen.add(continuation);
+        // Take the token so the player can't add the same batch too.
+        queue.continuation = undefined;
+        this.inFlight = { continuation, generation };
+
+        let batch: ParsedPanel;
+        try {
+          batch = parseContinuation(
+            await this.fetchNext(app, { continuation }),
+          );
+        } catch (error) {
+          if (sameQueue()) queue.continuation = continuation;
+          throw error;
+        } finally {
+          if (this.inFlight?.continuation === continuation) {
+            this.inFlight = undefined;
+          }
+        }
+        if (!sameQueue()) return;
+        if (!batch.found || !this.isActive()) {
+          queue.continuation = continuation;
+          if (!batch.found) this.page.log('unexpected continuation response');
+          break;
+        }
+
+        const fresh = withoutDuplicates(batch.items, this.state.items);
+        const items = fresh.slice(
+          0,
+          this.config.maxTracks - this.state.items.length,
+        );
+        if (items.length) {
+          const state = this.state;
+          this.dispatch({
+            type: 'ADD_ITEMS',
+            payload: {
+              nextQueueItemId: state.nextQueueItemId,
+              index: state.items.length,
+              items,
+              shuffleEnabled: false,
+              shouldAssignIds: true,
+            },
+          });
+          loaded += items.length;
+        }
+
+        if (items.length < fresh.length) {
+          // The next token would make the player skip the rest of this batch.
+          queue.continuation = undefined;
+          this.page.log(`stopped at the ${this.config.maxTracks} track cap`);
+          break;
+        }
+        if (batch.continuation && seen.has(batch.continuation)) {
+          queue.continuation = undefined;
+          this.page.log('server repeated a batch, stopped loading');
+          break;
+        }
+        queue.continuation = batch.continuation;
+      }
+    } catch (error) {
+      this.page.log('stopped loading the playlist', error);
+    } finally {
+      if (this.loadingGeneration === generation) this.loadingGeneration = -1;
+    }
+    if (loaded) {
+      this.page.log(
+        `loaded ${loaded} more tracks (${this.state.items.length} in queue)`,
+      );
+    }
+  }
+}
