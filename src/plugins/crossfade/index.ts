@@ -76,15 +76,15 @@ interface QueueState {
   repeatMode?: string;
 }
 
+interface QueueStore {
+  getState?: () => QueueState & { queue?: QueueState };
+}
+
 interface QueueElement extends HTMLElement {
   queue?: {
-    store?: {
-      getState?: () => QueueState & { queue?: QueueState };
-    };
+    store?: QueueStore & { store?: QueueStore };
   };
-  store?: {
-    getState?: () => QueueState & { queue?: QueueState };
-  };
+  store?: QueueStore & { store?: QueueStore };
 }
 
 const MAX_CAPTURE_BYTES = 32 * 1024 * 1024;
@@ -511,10 +511,6 @@ export default createPlugin<
       let boundVid: HTMLVideoElement | null = null;
 
       const guardedVideos = new WeakSet<HTMLVideoElement>();
-      const volumeDescriptor = Object.getOwnPropertyDescriptor(
-        HTMLMediaElement.prototype,
-        'volume',
-      );
 
       const getVideo = () => document.querySelector<HTMLVideoElement>('video');
       const getVideoId = () =>
@@ -522,13 +518,22 @@ export default createPlugin<
         new URLSearchParams(location.search).get('v');
 
       const rawVolumeSet = (el: HTMLMediaElement, val: number) => {
-        volumeDescriptor?.set?.call(el, val);
+        const descriptor = Object.getOwnPropertyDescriptor(
+          HTMLMediaElement.prototype,
+          'volume',
+        );
+        descriptor?.set?.call(el, val);
       };
 
-      const rawVolumeGet = (el: HTMLMediaElement): number =>
-        typeof volumeDescriptor?.get === 'function'
-          ? (volumeDescriptor.get.call(el) as number)
+      const rawVolumeGet = (el: HTMLMediaElement): number => {
+        const descriptor = Object.getOwnPropertyDescriptor(
+          HTMLMediaElement.prototype,
+          'volume',
+        );
+        return typeof descriptor?.get === 'function'
+          ? (descriptor.get.call(el) as number)
           : 1;
+      };
 
       const setVideoVolume = (el: HTMLMediaElement, val: number) => {
         internalWrite = true;
@@ -605,7 +610,10 @@ export default createPlugin<
       const getQueueList = () => {
         const queueEl = document.querySelector<QueueElement>('#queue');
         const rawState =
-          queueEl?.queue?.store?.getState?.() ?? queueEl?.store?.getState?.();
+          queueEl?.queue?.store?.store?.getState?.() ??
+          queueEl?.queue?.store?.getState?.() ??
+          queueEl?.store?.store?.getState?.() ??
+          queueEl?.store?.getState?.();
         const queueObj = rawState?.queue ?? rawState;
         if (!queueObj) {
           return { items: [] as QueueVideoRenderer[], idx: -1, repeat: 'NONE' };
@@ -686,7 +694,7 @@ export default createPlugin<
       const ramp = (
         el: HTMLMediaElement,
         fromVol: number,
-        toVol: number,
+        toVol: number | (() => number),
         durationMs: number,
         scaling: CrossfadePluginConfig['fadeScaling'] | undefined,
         onDone?: () => void,
@@ -694,11 +702,12 @@ export default createPlugin<
       ) => {
         const scaler = createScaler(scaling);
         const startInternal = scaler.toInternal(fromVol);
-        const endInternal = scaler.toInternal(toVol);
         const startTime = Date.now();
         const dur = Math.max(50, Number(durationMs) || 1000);
 
         const timerId = setInterval(() => {
+          const targetVol = typeof toVol === 'function' ? toVol() : toVol;
+          const endInternal = scaler.toInternal(targetVol);
           const progress = Math.min(1, (Date.now() - startTime) / dur);
           const delta = progress * (endInternal - startInternal);
           const nextVol = Math.max(
@@ -773,16 +782,22 @@ export default createPlugin<
       const findRecord = (
         blobUrl: string | null | undefined,
       ): MseRecord | null => {
-        if (blobUrl) {
-          const matched = mseByUrl.get(blobUrl);
-          if (matched && matched.chunks.length > 0) {
-            return matched;
-          }
+        if (!blobUrl) {
+          return null;
         }
-        for (let i = mseRecords.length - 1; i >= 0; i--) {
-          const rec = mseRecords[i];
-          if (rec && rec.chunks.length > 0) {
-            return rec;
+        const matched = mseByUrl.get(blobUrl);
+        return matched && matched.chunks.length > 0 ? matched : null;
+      };
+
+      const findBufferedSeekTime = (
+        audio: HTMLAudioElement,
+        targetTime: number,
+      ): number | null => {
+        for (let i = 0; i < audio.buffered.length; i++) {
+          const start = audio.buffered.start(i);
+          const end = audio.buffered.end(i);
+          if (start <= targetTime + 0.5 && end >= targetTime + 0.1) {
+            return Math.max(start, Math.min(targetTime, end - 0.05));
           }
         }
         return null;
@@ -834,27 +849,22 @@ export default createPlugin<
           if (started || mySeq !== seq || outEl !== audio) {
             return;
           }
-          for (let i = 0; i < audio.buffered.length; i++) {
-            if (
-              audio.buffered.start(i) <= seekTime + 0.5 &&
-              audio.buffered.end(i) >= seekTime + 0.1
-            ) {
-              started = true;
-              try {
-                audio.currentTime = Math.max(0, seekTime);
-              } catch {}
-              audio
-                .play()
-                .then(() => {
-                  beginFadeOut(audio, vol, mySeq);
-                })
-                .catch(() => {
-                  if (mySeq === seq && outEl === audio) {
-                    stopOut();
-                  }
-                });
-              return;
-            }
+          const bufferedSeek = findBufferedSeekTime(audio, seekTime);
+          if (bufferedSeek !== null) {
+            started = true;
+            try {
+              audio.currentTime = bufferedSeek;
+            } catch {}
+            audio
+              .play()
+              .then(() => {
+                beginFadeOut(audio, vol, mySeq);
+              })
+              .catch(() => {
+                if (mySeq === seq && outEl === audio) {
+                  stopOut();
+                }
+              });
           }
         };
 
@@ -877,31 +887,8 @@ export default createPlugin<
                 } catch {}
               }
               tryPlay();
-              if (!started) {
-                const endTime = audio.buffered.length
-                  ? audio.buffered.end(audio.buffered.length - 1)
-                  : 0;
-                if (endTime > 0.2) {
-                  started = true;
-                  try {
-                    audio.currentTime = Math.max(
-                      0,
-                      Math.min(seekTime, endTime - 0.15),
-                    );
-                  } catch {}
-                  audio
-                    .play()
-                    .then(() => {
-                      beginFadeOut(audio, vol, mySeq);
-                    })
-                    .catch(() => {
-                      if (mySeq === seq && outEl === audio) {
-                        stopOut();
-                      }
-                    });
-                } else {
-                  stopOut();
-                }
+              if (!started && mySeq === seq && outEl === audio) {
+                stopOut();
               }
             } catch {
               if (mySeq === seq && outEl === audio) {
@@ -940,7 +927,6 @@ export default createPlugin<
       ) => {
         const vol = getVolume(vid);
         if (!rec.chunks.length || vol <= 0) {
-          clickNext();
           return;
         }
 
@@ -959,6 +945,73 @@ export default createPlugin<
         outEl = audio;
         outUrl = url;
         audio.src = url;
+
+        let videoVolumeReduced = false;
+
+        const releaseOwnOut = () => {
+          if (mySeq === seq && outEl === audio) {
+            stopOut();
+            return;
+          }
+          try {
+            audio.pause();
+            audio.removeAttribute('src');
+            audio.load();
+          } catch {}
+          if (outUrl !== url) {
+            try {
+              URL.revokeObjectURL(url);
+            } catch {}
+          }
+        };
+
+        const restoreVideoVolume = () => {
+          if (!videoVolumeReduced) {
+            return;
+          }
+          videoVolumeReduced = false;
+          if (
+            getVideo() === vid &&
+            curId === fromId &&
+            !pendingIn &&
+            !fadingIn
+          ) {
+            const restoreVol =
+              typeof savedVol === 'number' && savedVol > 0 ? savedVol : vol;
+            if (restoreVol > 0) {
+              setVideoVolume(vid, restoreVol);
+            }
+          }
+        };
+
+        const isNearEnd = () => {
+          const sec = Number(getConfig()?.secondsBeforeEnd ?? 0);
+          if (sec <= 0 || !(vid.duration > 0) || Number.isNaN(vid.duration)) {
+            return false;
+          }
+          const trig = Math.max(0.25, sec + 0.45);
+          return vid.currentTime >= vid.duration - trig;
+        };
+
+        const isHandoffValid = () =>
+          mySeq === seq &&
+          outEl === audio &&
+          curId === fromId &&
+          !vid.paused &&
+          isNearEnd();
+
+        const abortHandoff = () => {
+          handoffMuting = false;
+          releaseOwnOut();
+          restoreVideoVolume();
+          if (
+            curId === fromId &&
+            autoId === fromId &&
+            (vid.paused || !isNearEnd())
+          ) {
+            autoId = null;
+          }
+        };
 
         audio.addEventListener(
           'ended',
@@ -982,18 +1035,28 @@ export default createPlugin<
 
         try {
           await new Promise<void>((resolve, reject) => {
-            ms.addEventListener('sourceopen', () => resolve(), { once: true });
-            setTimeout(() => reject(new Error('sourceopen timeout')), 3000);
+            let tid: ReturnType<typeof setTimeout>;
+            const onOpen = () => {
+              clearTimeout(tid);
+              resolve();
+            };
+            ms.addEventListener('sourceopen', onOpen, { once: true });
+            tid = setTimeout(() => {
+              ms.removeEventListener('sourceopen', onOpen);
+              reject(new Error('sourceopen timeout'));
+            }, 3000);
           });
 
-          if (mySeq !== seq || outEl !== audio || curId !== fromId) {
+          if (!isHandoffValid()) {
+            abortHandoff();
             return;
           }
 
           const sb = ms.addSourceBuffer(rec.mimeType);
           await appendChunks(sb, ms, ops);
 
-          if (mySeq !== seq || outEl !== audio || curId !== fromId) {
+          if (!isHandoffValid()) {
+            abortHandoff();
             return;
           }
 
@@ -1003,25 +1066,19 @@ export default createPlugin<
             } catch {}
           }
 
-          const nowTime = vid.currentTime;
-          const endTime = audio.buffered.length
-            ? audio.buffered.end(audio.buffered.length - 1)
-            : 0;
-          if (endTime <= 0.2) {
-            stopOut();
-            clickNext();
+          const targetTime = Math.max(0, vid.currentTime + 0.04);
+          const seekTime = findBufferedSeekTime(audio, targetTime);
+          if (seekTime === null) {
+            abortHandoff();
             return;
           }
 
-          audio.currentTime = Math.max(
-            0,
-            Math.min(nowTime + 0.04, endTime - 0.15),
-          );
+          audio.currentTime = seekTime;
           await audio.play();
           await new Promise((resolve) => setTimeout(resolve, 40));
 
-          if (mySeq !== seq || outEl !== audio || curId !== fromId) {
-            stopOut();
+          if (!isHandoffValid()) {
+            abortHandoff();
             return;
           }
 
@@ -1034,8 +1091,8 @@ export default createPlugin<
             );
             await new Promise((resolve) => setTimeout(resolve, lockMs));
             audio.playbackRate = 1;
-            if (mySeq !== seq || outEl !== audio || curId !== fromId) {
-              stopOut();
+            if (!isHandoffValid()) {
+              abortHandoff();
               return;
             }
           }
@@ -1048,13 +1105,14 @@ export default createPlugin<
             const t0 = Date.now();
             const dur = 80;
             const iv = setInterval(() => {
-              if (mySeq !== seq || outEl !== audio || curId !== fromId) {
+              if (!isHandoffValid()) {
                 clearInterval(iv);
                 resolve();
                 return;
               }
               const p = Math.min(1, (Date.now() - t0) / dur);
               try {
+                videoVolumeReduced = true;
                 setVideoVolume(vid, vol * (1 - p));
                 audio.volume = vol * p;
               } catch {}
@@ -1067,18 +1125,30 @@ export default createPlugin<
 
           handoffMuting = false;
 
-          if (mySeq !== seq || outEl !== audio || curId !== fromId) {
-            stopOut();
-            const currentVid = getVideo();
-            if (currentVid && currentVid.volume === 0 && vol > 0) {
-              setVideoVolume(currentVid, vol);
-            }
+          if (!isHandoffValid()) {
+            abortHandoff();
             return;
+          }
+
+          const cfg = getConfig();
+          if (cfg?.disableSameAlbum) {
+            const currentAlb = curAlbum ?? getAlbumForId(fromId, true);
+            const nextInfo = getNextInfo();
+            if (
+              currentAlb &&
+              nextInfo?.album &&
+              currentAlb === nextInfo.album
+            ) {
+              releaseOwnOut();
+              restoreVideoVolume();
+              return;
+            }
           }
 
           pendingIn = true;
           waitingNewTrack = true;
           handoffFromId = fromId;
+          videoVolumeReduced = true;
           setVideoVolume(vid, 0);
           audio.volume = vol;
           beginFadeOut(audio, vol, mySeq);
@@ -1089,8 +1159,12 @@ export default createPlugin<
               waitingNewTrack = false;
               handoffFromId = null;
               const currentVid = getVideo();
-              if (currentVid && currentVid.volume === 0 && vol > 0) {
-                setVideoVolume(currentVid, vol);
+              if (currentVid && currentVid.volume === 0) {
+                const restoreVol =
+                  typeof savedVol === 'number' && savedVol > 0 ? savedVol : vol;
+                if (restoreVol > 0) {
+                  setVideoVolume(currentVid, restoreVol);
+                }
               }
             }
           }, 5000);
@@ -1098,12 +1172,8 @@ export default createPlugin<
           clickNext();
         } catch {
           handoffMuting = false;
-          if (mySeq === seq && outEl === audio) {
-            stopOut();
-          }
-          if (curId === fromId) {
-            clickNext();
-          }
+          releaseOwnOut();
+          restoreVideoVolume();
         }
       };
 
@@ -1120,7 +1190,7 @@ export default createPlugin<
         inTimer = ramp(
           vid,
           0,
-          vol,
+          () => (typeof savedVol === 'number' && savedVol > 0 ? savedVol : vol),
           dur,
           cfg?.fadeScaling,
           () => {
