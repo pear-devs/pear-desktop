@@ -38,10 +38,13 @@ async function setup(
   await page.evaluate(
     async ({ modules, order, audioSampleRate, contentLength }) => {
       type Fixture = typeof import('./fixtures/gapless-regression');
-      const { regressionHarness } = (await import(
-        modules['gapless-regression']
-      )) as Fixture;
-      await regressionHarness(modules, order, audioSampleRate, contentLength);
+      const fixture = (await import(modules['gapless-regression'])) as Fixture;
+      await fixture.regressionHarness(
+        modules,
+        order,
+        audioSampleRate,
+        contentLength,
+      );
     },
     { modules, order, audioSampleRate, contentLength },
   );
