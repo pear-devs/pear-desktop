@@ -263,22 +263,21 @@ async function checkConsecutiveTransitions(seconds: number) {
   const options = { modules, seconds };
   await page.evaluate(async (options) => {
     const { modules, seconds } = options;
-    const { opus, wav } = (await import(
-      modules['gapless-audio']
-    )) as typeof import('./fixtures/gapless-audio');
-    const { mediaHeader, frame, concat } = (await import(
-      modules['gapless-ump']
-    )) as typeof import('./fixtures/gapless-ump');
+    type Audio = typeof import('./fixtures/gapless-audio');
+    type Ump = typeof import('./fixtures/gapless-ump');
+    const { opus, wav } = (await import(modules['gapless-audio'])) as Audio;
+    const ump = (await import(modules['gapless-ump'])) as Ump;
+    const { mediaHeader, frame, concat } = ump;
     const { createGaplessPlayback } = (await import(modules.controller)) as {
-      createGaplessPlayback(): {
+      createGaplessPlayback: () => {
         status(): { event: string; successes: number };
       };
     };
     const encoded: Uint8Array<ArrayBuffer> = await opus(seconds);
     const boundary = Math.min(50000, encoded.length - 1);
     const requests: string[] = [];
-    const rawFetch = async (input: RequestInfo | URL) => {
-      const url = new URL(String(input));
+    const rawFetch = (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : input);
       requests.push(url.searchParams.get('range')!);
       const from = Number(url.searchParams.get('range')!.split('-')[0]);
       const to = Number(url.searchParams.get('range')!.split('-')[1]);
@@ -288,11 +287,14 @@ async function checkConsecutiveTransitions(seconds: number) {
         frame(21, new Uint8Array([1, ...bytes])),
         frame(22, [1]),
       );
-      return new Response(result, {
-        headers: { 'content-type': 'application/vnd.yt-ump' },
-      });
+      return Promise.resolve(
+        new Response(result, {
+          headers: { 'content-type': 'application/vnd.yt-ump' },
+        }),
+      );
     };
     window.fetch = rawFetch;
+    // oxlint-disable-next-line typescript/unbound-method -- Compare identity after cleanup.
     const nativeOpen = XMLHttpRequest.prototype.open;
     const controller = createGaplessPlayback();
     const player = document.createElement('div');
