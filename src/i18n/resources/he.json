@@ -644,6 +644,7 @@
       "name": "Music Together [בטא]",
       "toast": {
         "add-song-failed": "נכשל בהוספת השיר",
+        "song-added": "הפריט נוסף לתור ההשמעה המשותף",
         "closed": "Music Together נסגר",
         "disconnected": "Music Together נותק",
         "host-failed": "נכשל באירוח Music Together",
