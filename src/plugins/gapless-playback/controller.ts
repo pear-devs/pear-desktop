@@ -397,6 +397,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       watchEnd(clip, start) {
         if (
           released ||
+          video.ended ||
           !retained ||
           retained.pause ||
           retained.heldPosition ||
@@ -475,6 +476,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         delay.delayTime.value = 0;
         for (const type of controlEvents)
           video.removeEventListener(type, onControl);
+        video.removeEventListener('ended', forgetEnd);
         if (output === result) output = undefined;
         restoreNativeRate();
         rateWatch?.restore();
@@ -1142,6 +1144,9 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       else recordRateChange(ctx.currentTime);
     });
     for (const type of controlEvents) video.addEventListener(type, onControl);
+    // The bridge reads the tail in capture phase. Release it here even when
+    // this is the final item or no successor was ready.
+    video.addEventListener('ended', forgetEnd);
     const watch = setInterval(() => {
       const p = document.querySelector<GaplessPlayer>('#movie_player');
       if (

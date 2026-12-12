@@ -220,9 +220,10 @@ export async function regressionHarness(
         getFloatTimeDomainData(data: Float32Array) {
           model.tailReads++;
           data.fill(0);
-          // Playback finishes 12 ms before the ended notification. Observe
-          // the original signal before the 200 ms native output delay.
-          const end = data.length - Math.round(audioSampleRate * 0.012);
+          // The native end precedes the notification by 12 ms (80 ms for
+          // the late case), before the 200 ms native output delay.
+          const gap = model.tail === 'late' ? 0.08 : 0.012;
+          const end = data.length - Math.round(audioSampleRate * gap);
           if (model.tail !== 'silent')
             data.set(samples.slice(-2048), end - 2048);
           if (index === 1 && model.tail === 'more audio') data[end + 1] = 0.1;
@@ -299,6 +300,9 @@ export async function regressionHarness(
   }
   const h = {
     controller,
+    silenceTail() {
+      samples.fill(0, samples.length - 1024);
+    },
     model,
     video,
     context,

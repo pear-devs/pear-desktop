@@ -37,7 +37,10 @@ async function setup(
 ) {
   await page.evaluate(
     async ({ modules, order, audioSampleRate, contentLength }) => {
-      const { regressionHarness } = await import(modules['gapless-regression']);
+      type Fixture = typeof import('./fixtures/gapless-regression');
+      const { regressionHarness } = (await import(
+        modules['gapless-regression']
+      )) as Fixture;
       await regressionHarness(modules, order, audioSampleRate, contentLength);
     },
     { modules, order, audioSampleRate, contentLength },
@@ -148,14 +151,16 @@ test('only a completed handoff reports success and preserves the aligned delay',
   expect(await page.evaluate('harness.snapshot().gate')).toBe(1);
 });
 
-async function prepareInterlude(contentLength?: number) {
-  await prepareSwitch(contentLength);
-  await page.evaluate(() => {
+async function prepareInterlude(tail = 'matching') {
+  await prepareSwitch(tail === 'partial' ? 100000 : undefined);
+  await page.evaluate((tail) => {
+    harness.model.tail = tail;
+    if (tail === 'silent') harness.silenceTail();
     Object.assign(document.querySelector('#movie_player')!, {
       getDuration: () => 13,
     });
     harness.model.clock += 0.3;
-  });
+  }, tail);
   await expect
     .poll(() => page.evaluate('harness.controller.status().event'))
     .toBe('ready');
@@ -173,10 +178,9 @@ for (const tail of [
   'partial',
 ]) {
   test(`interlude end scheduling preserves the last native frame (${tail})`, async () => {
-    await prepareInterlude(tail === 'partial' ? 100000 : undefined);
+    await prepareInterlude(tail);
     const result = await page.evaluate((tail) => {
       const h = harness;
-      h.model.tail = tail;
       if (tail === 'waiting' || tail === 'ratechange')
         h.video.dispatchEvent(new Event(tail));
       h.model.clock = tail === 'late' ? 11.88 : 11.812;
@@ -200,11 +204,38 @@ for (const tail of [
     expect(result.gate?.at).toBe(result.start);
     expect(result.gate?.value).toBe(0);
     expect(result.taps).toBe(0);
-    if (tail === 'matching') expect(result.reads).toBe(2);
-    if (tail === 'waiting' || tail === 'ratechange' || tail === 'partial')
+    if (tail === 'matching' || tail === 'silent') expect(result.reads).toBe(2);
+    if (
+      tail === 'waiting' ||
+      tail === 'ratechange' ||
+      tail === 'partial' ||
+      tail === 'late'
+    )
       expect(result.reads).toBe(0);
   });
 }
+
+test('the final interlude releases its end analysis even without a successor', async () => {
+  await prepareSwitch();
+  await page.evaluate(() => {
+    harness.model.order = ['A', 'B'];
+    harness.model.clock += 0.3;
+  });
+  await expect
+    .poll(() => page.evaluate('harness.controller.status().successes'))
+    .toBe(1);
+  const result = await page.evaluate(() => {
+    const element = harness.nodes.find((n) => n.kind === 'element')!;
+    const taps = () =>
+      element.connections.filter((n) => n.kind === 'splitter').length;
+    const before = taps();
+    harness.model.ended = true;
+    harness.model.paused = true;
+    harness.end();
+    return { before, after: taps(), delay: harness.snapshot().delay };
+  });
+  expect(result).toEqual({ before: 1, after: 0, delay: 0.2 });
+});
 
 test('replacing the successor during interlude preload preserves the audible delay', async () => {
   await prepareInterlude();
