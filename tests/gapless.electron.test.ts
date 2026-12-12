@@ -1,0 +1,745 @@
+import path from 'node:path';
+
+import {
+  test,
+  expect,
+  _electron as electron,
+  type ElectronApplication,
+  type Page,
+} from '@playwright/test';
+
+import { getGaplessModules } from './fixtures/gapless-modules';
+
+const root = path.resolve(import.meta.dirname, '..');
+let modules: Record<string, string>;
+let app: ElectronApplication;
+let page: Page;
+test.beforeAll(async () => {
+  modules = await getGaplessModules();
+});
+
+test.beforeEach(async ({}, info) => {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env))
+    if (value !== undefined) env[key] = value;
+  env.PEAR_GAPLESS_TEST_PROFILE = info.outputPath('profile');
+  delete env.ELECTRON_RUN_AS_NODE;
+  app = await electron.launch({
+    cwd: root,
+    args: [path.join(root, 'tests/fixtures/gapless-electron.cjs')],
+    env,
+  });
+  page = await app.firstWindow();
+});
+test.afterEach(async () => {
+  if (test.info().status !== test.info().expectedStatus)
+    console.log(
+      await page
+        .evaluate(
+          "window.harness ? JSON.stringify({status:harness.controller.status(),duration:harness.video.duration,position:harness.video.currentTime,requests:harness.requests}) : 'No harness'",
+        )
+        .catch(() => 'Page unavailable'),
+    );
+  await app?.close();
+});
+
+test('native bus forwards connections and mixes a prefix without muting or closing the media context', async () => {
+  const result = await page.evaluate(async (url) => {
+    const { prepareNativeGraph, resetNativeGraph } = await import(url);
+    const context = new AudioContext();
+    const source = context.createBufferSource();
+    const buffer = context.createBuffer(
+      1,
+      context.sampleRate,
+      context.sampleRate,
+    );
+    const samples = buffer.getChannelData(0);
+    for (let i = 0; i < samples.length; i++)
+      samples[i] = Math.sin(i * 0.08) * 0.2;
+    source.buffer = buffer;
+    source.loop = true;
+    // The graph's native source API is AudioNode.connect/disconnect. Using a
+    // buffer source exercises those exact browser methods without a network URL.
+    const graph = prepareNativeGraph(context, source);
+    const analyser = context.createAnalyser();
+    const originalDestination = source.connect(context.destination);
+    source.disconnect(context.destination);
+    source.connect(analyser);
+    analyser.connect(context.destination);
+    source.start();
+    await context.resume();
+    const wait = (ms: number) =>
+      new Promise((resolve) => setTimeout(resolve, ms));
+    const energy = () => {
+      const data = new Float32Array(analyser.fftSize);
+      analyser.getFloatTimeDomainData(data);
+      return data.reduce((sum, value) => sum + value * value, 0) / data.length;
+    };
+    await wait(150);
+    const native = energy();
+    graph.gate.gain.value = 0;
+    await wait(150);
+    const gated = energy();
+    const prefix = context.createBufferSource();
+    prefix.buffer = buffer;
+    prefix.loop = true;
+    prefix.connect(graph.bus);
+    prefix.start();
+    await wait(150);
+    const bridged = energy();
+    prefix.stop();
+    resetNativeGraph(graph);
+    await wait(150);
+    const restored = energy();
+    const state = context.state;
+    await context.close();
+    return {
+      native,
+      gated,
+      bridged,
+      restored,
+      state,
+      connectsToDestination: originalDestination === context.destination,
+    };
+  }, modules['audio-graph']);
+  expect(result.connectsToDestination).toBe(true);
+  expect(result.native).toBeGreaterThan(0.005);
+  expect(result.gated).toBeLessThan(1e-8);
+  expect(result.bridged).toBeGreaterThan(0.005);
+  expect(result.restored).toBeGreaterThan(0.005);
+  expect(result.state).toBe('running');
+});
+
+async function prepareController() {
+  await page.evaluate(async (url) => {
+    const { createGaplessPlayback } = await import(url);
+    const controller = createGaplessPlayback(() => model.blocked);
+    const p = document.createElement('div');
+    p.id = 'movie_player';
+    const video = document.createElement('video');
+    p.append(video);
+    document.body.append(p);
+    const queue = document.createElement('div');
+    queue.id = 'queue';
+    document.body.append(queue);
+    const model = { id: 'first', position: 174, next: 'next', blocked: false };
+    Object.assign(p, {
+      getVideoData: () => ({ video_id: model.id }),
+      getCurrentTime: () => model.position,
+      getDuration: () => 200,
+      preloadVideoByPlayerVars: () =>
+        fetch(
+          'https://r1.test.googlevideo.com/videoplayback?range=0-8191&itag=251',
+        ),
+    });
+    Object.assign(queue, {
+      queue: {
+        getItems: () => [
+          { playlistPanelVideoRenderer: { videoId: model.id, selected: true } },
+          { playlistPanelVideoRenderer: { videoId: model.next } },
+        ],
+      },
+    });
+    // A real local audio media element; unsupported preload data deliberately
+    // exercises the safe native-playback fallback, not a mocked audio clock.
+    const rate = 8000,
+      frames = rate * 2,
+      bytes = new ArrayBuffer(44 + frames * 2),
+      view = new DataView(bytes);
+    const str = (at: number, text: string) =>
+      [...text].forEach((x, i) => view.setUint8(at + i, x.charCodeAt(0)));
+    str(0, 'RIFF');
+    view.setUint32(4, bytes.byteLength - 8, true);
+    str(8, 'WAVE');
+    str(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, rate, true);
+    view.setUint32(28, rate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    str(36, 'data');
+    view.setUint32(40, frames * 2, true);
+    for (let i = 0; i < frames; i++)
+      view.setInt16(44 + i * 2, Math.sin(i * 0.2) * 6000, true);
+    video.src = URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
+    video.loop = true;
+    const context = new AudioContext(),
+      source = context.createMediaElementSource(video);
+    document.dispatchEvent(
+      new CustomEvent('peard:audio-source-created', {
+        detail: {
+          audioContext: context,
+          audioSource: source,
+          mediaElement: video,
+        },
+      }),
+    );
+    source.connect(context.destination);
+    const rawFetch = async () =>
+      new Response(new Uint8Array([1, 2]), {
+        headers: { 'content-type': 'audio/webm' },
+      });
+    window.fetch = rawFetch;
+    const nativeOpen = XMLHttpRequest.prototype.open;
+    await video.play();
+    await context.resume();
+    Object.assign(window, {
+      harness: { controller, model, context, video, rawFetch, nativeOpen },
+    });
+  }, modules.controller);
+  await expect
+    .poll(() => page.evaluate('harness.controller.status().active'))
+    .toBe(true);
+}
+
+for (const action of [
+  'queue',
+  'seek',
+  'skip',
+  'ad',
+  'rate',
+  'conflict',
+  'element',
+]) {
+  test(`changing ${action} cancels prefetch and preserves native playback and methods`, async () => {
+    await prepareController();
+    await page.evaluate((action) => {
+      const h = (
+        window as unknown as {
+          harness: {
+            model: {
+              next: string;
+              id: string;
+              blocked: boolean;
+              position: number;
+            };
+            video: HTMLVideoElement;
+          };
+        }
+      ).harness;
+      // Keep the launcher outside the preload window while checking cleanup.
+      h.model.position = 140;
+      if (action === 'queue') h.model.next = 'replacement';
+      if (action === 'seek') h.video.dispatchEvent(new Event('seeking'));
+      if (action === 'skip') h.model.id = 'manual-skip';
+      if (action === 'ad')
+        document.querySelector('#movie_player')!.classList.add('ad-showing');
+      if (action === 'rate') h.video.playbackRate = 1.25;
+      if (action === 'conflict') h.model.blocked = true;
+      if (action === 'element')
+        document
+          .querySelector('#movie_player')!
+          .replaceChildren(document.createElement('video'));
+    }, action);
+    await expect
+      .poll(() => page.evaluate('harness.controller.status().active'))
+      .toBe(false);
+    const status =
+      await page.evaluate(`({playing: !harness.video.paused, muted: harness.video.muted, context: harness.context.state,
+      fetchRestored: window.fetch === harness.rawFetch, xhrRestored: XMLHttpRequest.prototype.open === harness.nativeOpen})`);
+    expect(status).toEqual({
+      playing: action !== 'element',
+      muted: false,
+      context: 'running',
+      fetchRestored: true,
+      xhrRestored: true,
+    });
+    await page.evaluate('harness.controller.stop()');
+  });
+}
+
+test('real Opus prefixes bridge consecutive natural media ends through the original audio context', async () => {
+  await checkConsecutiveTransitions(26);
+});
+
+test('real Opus prefixes bridge both sides of a 13-second interlude', async () => {
+  await checkConsecutiveTransitions(13);
+});
+
+async function checkConsecutiveTransitions(seconds: number) {
+  test.setTimeout(90000);
+  const options = { modules, seconds };
+  await page.evaluate(async (options) => {
+    const { modules, seconds } = options;
+    type Audio = typeof import('./fixtures/gapless-audio');
+    type Ump = typeof import('./fixtures/gapless-ump');
+    const { opus, wav } = (await import(modules['gapless-audio'])) as Audio;
+    const ump = (await import(modules['gapless-ump'])) as Ump;
+    const { mediaHeader, frame, concat } = ump;
+    const { createGaplessPlayback } = (await import(modules.controller)) as {
+      createGaplessPlayback: () => {
+        status(): { event: string; successes: number };
+      };
+    };
+    const encoded: Uint8Array<ArrayBuffer> = await opus(seconds);
+    const boundary = Math.min(50000, encoded.length - 1);
+    const requests: string[] = [];
+    const rawFetch = (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      requests.push(url.searchParams.get('range')!);
+      const from = Number(url.searchParams.get('range')!.split('-')[0]);
+      const to = Number(url.searchParams.get('range')!.split('-')[1]);
+      const bytes = encoded.slice(from, to + 1);
+      const result = concat(
+        mediaHeader(url.searchParams.get('track')!, from),
+        frame(21, new Uint8Array([1, ...bytes])),
+        frame(22, [1]),
+      );
+      return Promise.resolve(
+        new Response(result, {
+          headers: { 'content-type': 'application/vnd.yt-ump' },
+        }),
+      );
+    };
+    window.fetch = rawFetch;
+    // oxlint-disable-next-line typescript/unbound-method -- Compare identity after cleanup.
+    const nativeOpen = XMLHttpRequest.prototype.open;
+    const controller = createGaplessPlayback();
+    const player = document.createElement('div');
+    player.id = 'movie_player';
+    const video = document.createElement('video');
+    video.volume = 0.4;
+    player.append(video);
+    document.body.append(player);
+    const queue = document.createElement('div');
+    queue.id = 'queue';
+    document.body.append(queue);
+    const model = { id: 'first' };
+    const preloads: { id: string; remaining: number; successes: number }[] = [];
+    const controls = Object.assign(player, {
+      getVideoData: () => ({ video_id: model.id }),
+      getCurrentTime: () =>
+        model.id === 'first' ? 174 + video.currentTime : video.currentTime,
+      getDuration: () => (model.id === 'first' ? 200 : seconds),
+      preloadVideoByPlayerVars: (vars: { video_id: string }) => {
+        preloads.push({
+          id: vars.video_id,
+          remaining: controls.getDuration() - controls.getCurrentTime(),
+          successes: controller.status().successes,
+        });
+        return fetch(
+          `https://r1.test.googlevideo.com/videoplayback?range=0-${boundary - 1}&itag=251&clen=${encoded.length}&rn=1&track=${vars.video_id}`,
+        );
+      },
+    });
+    Object.assign(queue, {
+      queue: {
+        getItems: () =>
+          ['first', 'next', 'third'].map((videoId) => ({
+            playlistPanelVideoRenderer: {
+              videoId,
+              selected: videoId === model.id,
+            },
+          })),
+      },
+    });
+    const context = new AudioContext(),
+      source = context.createMediaElementSource(video);
+    document.dispatchEvent(
+      new CustomEvent('peard:audio-source-created', {
+        detail: {
+          audioContext: context,
+          audioSource: source,
+          mediaElement: video,
+        },
+      }),
+    );
+    source.connect(context.destination);
+    video.src = URL.createObjectURL(new Blob([wav(4)], { type: 'audio/wav' }));
+    await video.play();
+    await context.resume();
+    while (controller.status().event !== 'ready') {
+      if (video.ended)
+        throw Error('Preload did not complete before the first song ended');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    video.addEventListener('ended', () => {
+      if (model.id === 'third') return;
+      model.id = model.id === 'first' ? 'next' : 'third';
+      video.src = URL.createObjectURL(
+        new Blob([encoded], { type: 'audio/webm' }),
+      );
+      video.play().catch(console.error);
+    });
+    Object.assign(window, {
+      harness: {
+        controller,
+        context,
+        video,
+        requests,
+        rawFetch,
+        nativeOpen,
+        preloads,
+      },
+    });
+  }, options);
+  await expect
+    .poll(() => page.evaluate('harness.preloads.map(p => p.id)'), {
+      timeout: 18000,
+    })
+    .toEqual(['next', 'third']);
+  const third = await page.evaluate<{ remaining: number; successes: number }>(
+    'harness.preloads[1]',
+  );
+  expect(third.successes).toBe(1);
+  expect(third.remaining).toBeGreaterThan(2);
+  if (seconds === 13) expect(third.remaining).toBeLessThan(10);
+  await expect
+    .poll(() => page.evaluate('harness.controller.status().successes'), {
+      timeout: 50000,
+    })
+    .toBe(2);
+  await expect
+    .poll(() => page.evaluate('harness.controller.status().active'))
+    .toBe(false);
+  const result = await page.evaluate<{
+    status: { fallbacks: number; differenceMs: number };
+    playing: boolean;
+    muted: boolean;
+    context: string;
+    requests: string[];
+    fetchRestored: boolean;
+    xhrRestored: boolean;
+  }>(`({status: harness.controller.status(), playing: !harness.video.paused,
+    muted: harness.video.muted, context: harness.context.state, requests: harness.requests,
+    fetchRestored: window.fetch === harness.rawFetch, xhrRestored: XMLHttpRequest.prototype.open === harness.nativeOpen})`);
+  expect(result.status.fallbacks).toBe(0);
+  expect(Math.abs(result.status.differenceMs)).toBeLessThan(1.5);
+  expect(result.requests).toHaveLength(4);
+  expect(result.playing).toBe(true);
+  expect(result.muted).toBe(false);
+  expect(result.context).toBe('running');
+  expect(result.fetchRestored).toBe(true);
+  expect(result.xhrRestored).toBe(true);
+  await page.evaluate('harness.controller.stop()');
+}
+
+for (const explicitPause of [false, true]) {
+  test(`delayed native source startup preserves the audible prefix and honors player pause (${explicitPause})`, async () => {
+    const fixture = 'http://127.0.0.1/gapless-audio-fixture';
+    await page.route(fixture, (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        body: '<title>Gapless loading PCM fixture</title>',
+      }),
+    );
+    await page.goto(fixture);
+    const result = await page.evaluate(
+      async ({ modules, explicitPause }) => {
+        const { checkDelayedNativeStartup } = await import(
+          modules['gapless-startup']
+        );
+        return (await checkDelayedNativeStartup(modules, explicitPause)) as {
+          nativePausedDuringLoading: boolean;
+          bridgeActiveDuringLoading: boolean;
+          bridgeEnergy: number;
+          nativeEnergyAfter: number;
+          successes: number;
+          fallbacks: number;
+          pausedAfter: boolean;
+          state: string;
+          differenceMs: number;
+        };
+      },
+      { modules, explicitPause },
+    );
+    expect(result.nativePausedDuringLoading).toBe(true);
+    expect(result.bridgeActiveDuringLoading).toBe(true);
+    expect(result.bridgeEnergy).toBeGreaterThan(1e-5);
+    expect(result.state).toBe('running');
+    if (explicitPause) {
+      expect(result.successes).toBe(0);
+      expect(result.fallbacks).toBe(1);
+      expect(result.pausedAfter).toBe(true);
+    } else {
+      expect(result.successes).toBe(1);
+      expect(result.fallbacks).toBe(0);
+      expect(result.pausedAfter).toBe(false);
+      expect(result.nativeEnergyAfter).toBeGreaterThan(1e-5);
+      expect(Math.abs(result.differenceMs)).toBeLessThan(1.5);
+    }
+  });
+}
+
+for (const variation of [
+  'player pause before native pause',
+  'seek during player pause',
+  'seek on resume from player pause',
+  'rate change during player pause',
+] as const) {
+  test(`player pause mutes the prefix and native PCM (${variation})`, async () => {
+    const fixture = 'http://127.0.0.1/gapless-audio-fixture';
+    await page.route(fixture, (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        body: '<title>Gapless logical pause PCM fixture</title>',
+      }),
+    );
+    await page.goto(fixture);
+    const result = await page.evaluate(
+      async ({ modules, variation }) => {
+        const { checkDelayedNativeStartup } = await import(
+          modules['gapless-startup']
+        );
+        return (
+          await checkDelayedNativeStartup(modules, false, undefined, variation)
+        ).pauseBeforeNativePause as {
+          prefixWasActive: boolean;
+          nativeWasPlaying: boolean;
+          mutedBlocks: number;
+          audibleSamples: number;
+          firstResumed?: number;
+          lastHeard?: number;
+          completionBlock?: number;
+          audibleBlock?: number;
+          rateAfterResume: number;
+          resumed: boolean;
+        };
+      },
+      { modules, variation },
+    );
+    expect(result.prefixWasActive).toBe(true);
+    expect(result.nativeWasPlaying).toBe(true);
+    expect(result.mutedBlocks).toBeGreaterThan(20);
+    expect(result.audibleSamples).toBe(0);
+    expect(result.resumed).toBe(true);
+    expect(result.rateAfterResume).toBe(
+      variation === 'rate change during player pause' ? 1.5 : 1,
+    );
+    if (variation === 'seek during player pause')
+      expect(result.firstResumed).toBeCloseTo(4.25, 2);
+    if (variation === 'seek on resume from player pause') {
+      expect(result.firstResumed).toBeCloseTo(4.75, 2);
+      expect(result.audibleBlock).toBeGreaterThanOrEqual(
+        result.completionBlock!,
+      );
+    }
+    if (variation === 'rate change during player pause')
+      expect(Math.abs(result.firstResumed! - result.lastHeard!)).toBeLessThan(
+        0.08,
+      );
+  });
+}
+
+for (const { pauseMs, variation } of [
+  { pauseMs: 100, variation: undefined },
+  { pauseMs: 600, variation: undefined },
+  { pauseMs: 100, variation: 'faster' },
+  { pauseMs: 100, variation: 'slower' },
+  { pauseMs: 100, variation: 'batched rates' },
+  { pauseMs: 150, variation: 'batched pauses' },
+  { pauseMs: 600, variation: 'late pause' },
+  { pauseMs: 55, variation: 'pause with a stale event timestamp' },
+  { pauseMs: 100, variation: 'zero-delay player pause' },
+  { pauseMs: 100, variation: 'zero-delay player pause without native pause' },
+  { pauseMs: 100, variation: 'zero-delay player pause with a seek on resume' },
+  { pauseMs: 80, variation: 'rapid resume' },
+] as const) {
+  test(`committed native output resumes from the last audible PCM (${variation ?? `${pauseMs}ms pause`})`, async () => {
+    const fixture = 'http://127.0.0.1/gapless-audio-fixture';
+    await page.route(fixture, (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        body: '<title>Gapless PCM fixture</title>',
+      }),
+    );
+    await page.goto(fixture);
+    const result = await page.evaluate(
+      async ({ modules, pauseMs, variation }) => {
+        const { checkDelayedNativeStartup } = await import(
+          modules['gapless-startup']
+        );
+        return (
+          await checkDelayedNativeStartup(modules, false, pauseMs, variation)
+        ).pauseContinuity as {
+          lastHeard: number;
+          firstResumed: number;
+          silence: number;
+          delayAfter: number;
+          firstAudibleBlock: number;
+          completionBlock?: number;
+        };
+      },
+      { modules, pauseMs, variation },
+    );
+    if (variation !== 'rapid resume') expect(result.silence).toBeLessThan(1e-6);
+    if (variation === 'zero-delay player pause with a seek on resume') {
+      expect(result.firstResumed).toBeCloseTo(9.25, 2);
+      expect(result.firstAudibleBlock).toBeGreaterThanOrEqual(
+        result.completionBlock!,
+      );
+    } else {
+      expect(Math.abs(result.firstResumed - result.lastHeard)).toBeLessThan(
+        0.045,
+      );
+    }
+    expect(result.delayAfter).toBe(0);
+  });
+}
+
+for (const { variation, selected } of [
+  { variation: 'held reload', selected: 115 },
+  { variation: 'held reload with delayed seeked', selected: 115 },
+  { variation: 'held reload superseded during seek', selected: 118.25 },
+  { variation: 'held reload superseded without track id', selected: 118.25 },
+  { variation: 'held reload after paused seek completion', selected: 118.25 },
+  { variation: 'held reload first seek without track id', selected: 115 },
+  { variation: 'held reload restarted during seek', selected: 115 },
+  { variation: 'held reload replaced by another track', selected: 0 },
+  { variation: 'newer held seek', selected: 118.25 },
+  { variation: 'seek before playing', selected: 168 },
+  { variation: 'seek before playing without startup seek', selected: 168 },
+  { variation: 'seek during startup', selected: 168 },
+  { variation: 'seek without track id', selected: 168 },
+  { variation: 'fragment startup', selected: 115 },
+  { variation: 'return to startup position', selected: 114.65 },
+  { variation: 'seek before startup position is observed', selected: 168 },
+  { variation: 'clamped startup position', selected: 115 },
+  { variation: 'manual zero after clamp', selected: 0 },
+  { variation: 'seek before metadata and play', selected: 168 },
+  { variation: 'decimal fragment startup', selected: 115 },
+  { variation: 'repeated fragment startup', selected: 115 },
+] as const) {
+  test(`reload resumes audible PCM at ${selected}s (${variation})`, async () => {
+    const fixture = 'http://127.0.0.1/gapless-audio-fixture';
+    await page.route(fixture, (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        body: '<title>Gapless seek PCM fixture</title>',
+      }),
+    );
+    await page.goto(fixture);
+    const result = await page.evaluate(
+      async ({ modules, variation }) => {
+        const { checkDelayedNativeStartup } = await import(
+          modules['gapless-startup']
+        );
+        return (await checkDelayedNativeStartup(modules, false, 80, variation))
+          .pauseContinuity as {
+          selected: number;
+          beforeResume: number;
+          eventsBeforeMetadata: string[];
+          playsBeforeResume: number;
+          pausedBeforeResume: boolean;
+          firstResumed: number;
+          silence: number;
+          firstAudibleBlock: number;
+          resumeBlock: number;
+          completionBlock?: number;
+          positionWhileNotificationDelayed?: number;
+          pauseAfterSeek?: { rate: number; position: number; trusted: boolean };
+          playbackRateAfterResume: number;
+        };
+      },
+      { modules, variation },
+    );
+    expect(result.selected).toBe(selected);
+    if (variation === 'seek before metadata and play') {
+      expect(result.eventsBeforeMetadata).toEqual(['play', 'waiting']);
+      expect(result.beforeResume - selected).toBeGreaterThan(0.15);
+    } else if (variation === 'clamped startup position') {
+      expect(result.playsBeforeResume).toBe(0);
+      expect(result.pausedBeforeResume).toBe(true);
+      expect(result.beforeResume).toBeCloseTo(173, 6);
+    } else if (variation === 'held reload replaced by another track') {
+      expect(result.beforeResume).toBeGreaterThan(115.15);
+    } else if (selected === 168 || selected === 114.65 || selected === 0) {
+      expect(result.playsBeforeResume).toBe(0);
+      expect(result.pausedBeforeResume).toBe(true);
+      expect(result.beforeResume).toBeCloseTo(selected, 6);
+    } else if (variation.endsWith('fragment startup')) {
+      const fragmentPosition =
+        variation === 'repeated fragment startup' ? 25 : 15;
+      expect(result.beforeResume).toBeGreaterThan(fragmentPosition);
+      expect(result.beforeResume).toBeLessThan(fragmentPosition + 1);
+    } else if (variation === 'held reload first seek without track id') {
+      expect(result.beforeResume).toBeGreaterThan(0.15);
+      expect(result.beforeResume).toBeLessThan(1);
+    } else if (
+      variation.startsWith('held reload superseded') ||
+      variation === 'held reload after paused seek completion'
+    ) {
+      expect(result.beforeResume).toBeGreaterThan(115.15);
+      expect(result.beforeResume).toBeLessThan(selected);
+    } else expect(result.beforeResume - selected).toBeGreaterThan(0.15);
+    expect(result.silence).toBeLessThan(1e-6);
+    expect(result.firstAudibleBlock).toBeGreaterThanOrEqual(result.resumeBlock);
+    if (
+      variation === 'held reload with delayed seeked' ||
+      variation.startsWith('held reload superseded')
+    ) {
+      expect(result.completionBlock).toBeGreaterThan(result.resumeBlock);
+      expect(result.firstAudibleBlock).toBeGreaterThanOrEqual(
+        result.completionBlock!,
+      );
+      expect(result.positionWhileNotificationDelayed).toBeCloseTo(selected, 6);
+    }
+    if (variation === 'held reload after paused seek completion') {
+      expect(result.pauseAfterSeek).toEqual({
+        position: selected,
+        rate: 0,
+        trusted: true,
+      });
+      expect(result.firstAudibleBlock).toBeGreaterThanOrEqual(
+        result.completionBlock!,
+      );
+    }
+    expect(result.playbackRateAfterResume).toBe(1);
+    expect(Math.abs(result.firstResumed - selected)).toBeLessThan(0.015);
+  });
+}
+
+for (const [outcome, preparationDelay] of [
+  ['pause', 0],
+  ['rate', 0],
+  ['complete', 0],
+  ['complete', 1200],
+  ['pause-after-handoff', 0],
+] as const) {
+  test(`native analysis input is removed after ${outcome} (${preparationDelay}ms preparation delay), preserving native output`, async () => {
+    const result = await page.evaluate(
+      async ({ modules, outcome, preparationDelay }) => {
+        const { checkAnalysisCleanup } = await import(
+          modules['gapless-cleanup']
+        );
+        return (await checkAnalysisCleanup(
+          modules,
+          outcome,
+          preparationDelay,
+        )) as {
+          connectedBefore: boolean;
+          inputRemained: boolean;
+          energy: number;
+          energyBeforePause: number;
+          contextState: string;
+          delayBefore: number;
+          delayAfter: number;
+          successes: number;
+          fallbacks: number;
+        };
+      },
+      { modules, outcome, preparationDelay },
+    );
+    expect(result.connectedBefore).toBe(true);
+    expect(result.inputRemained).toBe(false);
+    expect(result.contextState).toBe('running');
+    if (outcome === 'complete' || outcome === 'pause-after-handoff') {
+      expect(result.successes).toBe(1);
+      expect(result.fallbacks).toBe(0);
+      expect(result.delayBefore).toBeGreaterThan(0.01);
+      if (outcome === 'complete')
+        expect(result.delayAfter).toBeCloseTo(result.delayBefore, 5);
+      else expect(result.delayAfter).toBe(0);
+    } else {
+      expect(result.successes).toBe(0);
+      expect(result.fallbacks).toBe(outcome === 'pause' ? 0 : 1);
+      expect(result.delayAfter).toBe(0);
+    }
+    if (outcome === 'pause-after-handoff') {
+      expect(result.energyBeforePause).toBeGreaterThan(1e-5);
+      expect(result.energy).toBeLessThan(1e-6);
+    } else if (outcome !== 'pause') expect(result.energy).toBeGreaterThan(1e-5);
+  });
+}
