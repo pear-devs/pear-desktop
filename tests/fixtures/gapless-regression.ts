@@ -4,6 +4,7 @@ export async function regressionHarness(
   modules: Record<string, string>,
   order = ['A', 'B', 'C'],
   audioSampleRate = 48000,
+  contentLength = 8192,
 ) {
   const { createGaplessPlayback } = await import(modules.controller);
   const { concat, frame, mediaHeader } = await import(modules['gapless-ump']);
@@ -23,6 +24,8 @@ export async function regressionHarness(
     mediaTime: 100,
     playerTime: undefined as number | undefined,
     clock: 0,
+    tail: 'matching',
+    tailReads: 0,
     seeks: [] as number[],
     closes: 0,
   };
@@ -109,7 +112,7 @@ export async function regressionHarness(
       model.id === 'A' ? 174 : (model.playerTime ?? model.mediaTime - 100),
     preloadVideoByPlayerVars: (vars: { video_id: string }) =>
       fetch(
-        'https://r1.test.googlevideo.com/videoplayback?range=0-4095&itag=251&clen=8192&track=' +
+        `https://r1.test.googlevideo.com/videoplayback?range=0-4095&itag=251&clen=${contentLength}&track=` +
           vars.video_id,
       ),
   });
@@ -157,6 +160,7 @@ export async function regressionHarness(
     onended?: () => void;
     onaudioprocess?: (e: ProcessEvent) => void;
     started = false;
+    startedAt?: number;
     stopped = false;
     constructor(public kind: string) {
       this.delayTime.value = 0;
@@ -165,9 +169,13 @@ export async function regressionHarness(
       this.connections.push(target);
       return target;
     }
-    disconnect() {}
-    start() {
+    disconnect(target?: Node) {
+      if (target)
+        this.connections = this.connections.filter((n) => n !== target);
+    }
+    start(at?: number) {
       this.started = true;
+      this.startedAt = at;
     }
     stop() {
       this.stopped = true;
@@ -206,8 +214,27 @@ export async function regressionHarness(
     createChannelMerger: () => node('merger'),
     createScriptProcessor: () => node('processor'),
     createBufferSource: () => node('buffer'),
+    createAnalyser() {
+      const index = nodes.filter((n) => n.kind === 'analyser').length % 2;
+      return Object.assign(node('analyser'), {
+        getFloatTimeDomainData(data: Float32Array) {
+          model.tailReads++;
+          data.fill(0);
+          // Playback finishes 12 ms before the ended notification. Observe
+          // the original signal before the 200 ms native output delay.
+          const end = data.length - Math.round(audioSampleRate * 0.012);
+          if (model.tail !== 'silent')
+            data.set(samples.slice(-2048), end - 2048);
+          if (index === 1 && model.tail === 'more audio') data[end + 1] = 0.1;
+          if (index === 1 && model.tail === 'mismatch')
+            data.fill(0.1, end - 1024, end);
+        },
+      });
+    },
     decodeAudioData: async () => ({
       duration: 12,
+      numberOfChannels: 2,
+      length: samples.length,
       sampleRate: audioSampleRate,
       getChannelData: () => samples,
     }),

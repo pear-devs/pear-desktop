@@ -30,13 +30,17 @@ test.beforeEach(async ({}, info) => {
 test.afterEach(async () => {
   await app?.close();
 });
-async function setup(order = ['A', 'B', 'C'], audioSampleRate = 48000) {
+async function setup(
+  order = ['A', 'B', 'C'],
+  audioSampleRate = 48000,
+  contentLength?: number,
+) {
   await page.evaluate(
-    async ({ modules, order, audioSampleRate }) => {
+    async ({ modules, order, audioSampleRate, contentLength }) => {
       const { regressionHarness } = await import(modules['gapless-regression']);
-      await regressionHarness(modules, order, audioSampleRate);
+      await regressionHarness(modules, order, audioSampleRate, contentLength);
     },
-    { modules, order, audioSampleRate },
+    { modules, order, audioSampleRate, contentLength },
   );
 }
 for (const timing of ['poll', 'at-end'])
@@ -81,8 +85,8 @@ test('pause while the next track is buffering stops the independent prefix immed
   expect(result.delay).toBe(0);
   expect(result.closes).toBe(0);
 });
-async function prepareSwitch() {
-  await prepareAlignmentSeek();
+async function prepareSwitch(contentLength?: number) {
+  await prepareAlignmentSeek(undefined, contentLength);
   await page.evaluate(
     'harness.model.clock=7;harness.finishSeek();harness.feedMatches(0,1)',
   );
@@ -144,8 +148,8 @@ test('only a completed handoff reports success and preserves the aligned delay',
   expect(await page.evaluate('harness.snapshot().gate')).toBe(1);
 });
 
-async function prepareInterlude() {
-  await prepareSwitch();
+async function prepareInterlude(contentLength?: number) {
+  await prepareSwitch(contentLength);
   await page.evaluate(() => {
     Object.assign(document.querySelector('#movie_player')!, {
       getDuration: () => 13,
@@ -156,6 +160,50 @@ async function prepareInterlude() {
     .poll(() => page.evaluate('harness.controller.status().event'))
     .toBe('ready');
   expect(await page.evaluate('harness.snapshot().delay')).toBe(0.2);
+}
+
+for (const tail of [
+  'matching',
+  'more audio',
+  'mismatch',
+  'silent',
+  'waiting',
+  'ratechange',
+  'late',
+  'partial',
+]) {
+  test(`interlude end scheduling preserves the last native frame (${tail})`, async () => {
+    await prepareInterlude(tail === 'partial' ? 100000 : undefined);
+    const result = await page.evaluate((tail) => {
+      const h = harness;
+      h.model.tail = tail;
+      if (tail === 'waiting' || tail === 'ratechange')
+        h.video.dispatchEvent(new Event(tail));
+      h.model.clock = tail === 'late' ? 11.88 : 11.812;
+      h.model.ended = true;
+      h.end();
+      const start = h.nodes
+        .filter((n) => n.kind === 'buffer')
+        .at(-1)?.startedAt;
+      const gate = h.nodes.find((n) => n.kind === 'gain')!.gain.events.at(-1);
+      const source = h.nodes.find((n) => n.kind === 'element')!;
+      return {
+        start,
+        gate,
+        reads: h.model.tailReads,
+        taps: source.connections.filter((n) => n.kind === 'splitter').length,
+      };
+    }, tail);
+    const expected =
+      tail === 'matching' ? 12 : tail === 'late' ? 12.08 : 12.012;
+    expect(result.start).toBeCloseTo(expected, 7);
+    expect(result.gate?.at).toBe(result.start);
+    expect(result.gate?.value).toBe(0);
+    expect(result.taps).toBe(0);
+    if (tail === 'matching') expect(result.reads).toBe(2);
+    if (tail === 'waiting' || tail === 'ratechange' || tail === 'partial')
+      expect(result.reads).toBe(0);
+  });
 }
 
 test('replacing the successor during interlude preload preserves the audible delay', async () => {
@@ -1582,8 +1630,11 @@ test('an actual pause is honored even while the internal alignment seek is pendi
   expect(paused.seeks).toHaveLength(1);
 });
 
-async function prepareAlignmentSeek(audioSampleRate = 48000) {
-  await setup(undefined, audioSampleRate);
+async function prepareAlignmentSeek(
+  audioSampleRate = 48000,
+  contentLength?: number,
+) {
+  await setup(undefined, audioSampleRate, contentLength);
   await page.evaluate(
     'harness.end();harness.next();harness.model.clock=5.7;harness.feedIdentity()',
   );

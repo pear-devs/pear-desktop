@@ -104,6 +104,13 @@ transparent per-source routing remains until the requested restart.
   so a 13-second interlude has time after the previous handoff. Longer tracks
   still require more than ten seconds. Only one transition runs at a time.
   If the prefix is not ready by the natural end, normal playback continues.
+- A short song can fit entirely in the bounded preload. After a successful
+  handoff, the controller keeps its last 1,024 samples per channel and checks
+  the native audio before the delay at natural end. If the end matches and
+  only zeros follow, the next song can start on the predicted audio frame,
+  removing up to 50 ms of event latency. This preserves silence in the file.
+  Partial downloads, insufficient delay, interrupted playback or uncertain
+  matches use ordinary transition timing. No extra media is requested.
 - The active player's `preloadVideoByPlayerVars` and its matching UMP WebM/Opus
   response (itags 249/250/251) must be available. These are undocumented APIs.
 - A bounded continuation uses the same authorized request context and at most
