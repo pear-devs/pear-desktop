@@ -196,11 +196,15 @@ test('an explicit player pause at the interlude end prevents a new bridge', asyn
   const paused = await page.evaluate(() => {
     harness.model.playerState = 2;
     harness.model.ended = true;
+    harness.model.clock += 0.1;
+    harness.model.mediaTime += 0.1;
     harness.end();
     return harness.snapshot();
   });
   expect(paused.prefixes).toHaveLength(1);
   expect(paused.status).toMatchObject({ active: false, reason: 'paused' });
+  expect(paused.gate).toBe(0);
+  expect(paused.delay).toBe(0);
 });
 
 for (const [duration, minimum] of [

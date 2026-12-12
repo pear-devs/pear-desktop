@@ -56,6 +56,7 @@ interface Output {
     options: { cursor?: NativePosition; event?: Event; heldPosition?: number },
   ): void;
   setRecoveryRate(active: boolean): void;
+  updateRetained(p: GaplessPlayer, event: Event): void;
   refresh(): void;
   update(): void;
   release(): void;
@@ -405,6 +406,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         if (active && video.playbackRate !== 1) holdNativeRate(1);
         else if (!active && nativeRateHold?.rate === 1) restoreNativeRate();
       },
+      updateRetained,
       refresh() {
         result.update();
       },
@@ -2038,10 +2040,13 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       mutedSink = undefined;
     }
 
-    function startBridge() {
+    function startBridge(event: Event) {
       const queuedId = successor(queue, currentId)?.videoId;
       if (source || terminal) return;
       if (playerPaused(p, video)) {
+        // The player can pause before the media element reports it. Mute the
+        // previous handoff's delayed tail now, without waiting for a poll.
+        output?.updateRetained(p, event);
         stop('paused');
         return;
       }
@@ -2470,7 +2475,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       if (type === 'ended' && track === 'current' && ended == null) {
         ended = time();
         try {
-          startBridge();
+          startBridge(event);
         } catch {
           stop('bridge could not start');
         }
