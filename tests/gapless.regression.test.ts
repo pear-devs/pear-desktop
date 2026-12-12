@@ -144,6 +144,43 @@ test('only a completed handoff reports success and preserves the aligned delay',
   expect(await page.evaluate('harness.snapshot().gate')).toBe(1);
 });
 
+for (const [duration, minimum] of [
+  [13, 2],
+  [42, 2],
+  [43, 10],
+  [200, 10],
+]) {
+  test(`preload cutoff after handoff for a ${duration}-second track`, async () => {
+    await prepareSwitch();
+    await page.evaluate(
+      ({ duration, minimum }) => {
+        const h = harness;
+        h.model.playerTime = duration - minimum;
+        let reads = 0;
+        Object.assign(document.querySelector('#movie_player')!, {
+          getDuration: () => {
+            reads++;
+            return duration;
+          },
+        });
+        Object.assign(window, { durationReads: () => reads });
+        h.model.clock += 0.3;
+      },
+      { duration, minimum },
+    );
+    await expect
+      .poll(() => page.evaluate('durationReads()'))
+      .toBeGreaterThan(0);
+    expect(await page.evaluate('harness.controller.status().attempts')).toBe(1);
+    await page.evaluate('harness.model.playerTime -= 0.1');
+    await expect
+      .poll(() => page.evaluate('harness.controller.status().event'))
+      .toBe('ready');
+    expect(await page.evaluate('harness.controller.status().attempts')).toBe(2);
+    await page.evaluate('harness.controller.stop()');
+  });
+}
+
 for (const action of ['pause', 'rate', 'disable'] as const) {
   test(`the audio gate owns the position before success is recorded (${action})`, async () => {
     await prepareSwitch();

@@ -99,6 +99,11 @@ transparent per-source routing remains until the requested restart.
 ## Supported transport and fallbacks
 
 - The next item must be identifiable in the loaded queue by the playing video ID.
+- Preloading starts with at most 42 seconds remaining. A track up to 42 seconds
+  long can still start preparing its successor with more than two seconds left,
+  so a 13-second interlude has time after the previous handoff. Longer tracks
+  still require more than ten seconds. Only one transition runs at a time.
+  If the prefix is not ready by the natural end, normal playback continues.
 - The active player's `preloadVideoByPlayerVars` and its matching UMP WebM/Opus
   response (itags 249/250/251) must be available. These are undocumented APIs.
 - A bounded continuation uses the same authorized request context and at most

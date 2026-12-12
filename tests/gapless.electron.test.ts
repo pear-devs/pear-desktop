@@ -251,12 +251,30 @@ for (const action of [
 }
 
 test('real Opus prefixes bridge consecutive natural media ends through the original audio context', async () => {
+  await checkConsecutiveTransitions(26);
+});
+
+test('real Opus prefixes bridge both sides of a 13-second interlude', async () => {
+  await checkConsecutiveTransitions(13);
+});
+
+async function checkConsecutiveTransitions(seconds: number) {
   test.setTimeout(90000);
-  await page.evaluate(async (modules) => {
-    const { opus, wav } = await import(modules['gapless-audio']);
-    const { mediaHeader, frame, concat } = await import(modules['gapless-ump']);
-    const { createGaplessPlayback } = await import(modules.controller);
-    const encoded: Uint8Array<ArrayBuffer> = await opus(26);
+  const options = { modules, seconds };
+  await page.evaluate(async (options) => {
+    const { modules, seconds } = options;
+    const { opus, wav } = (await import(
+      modules['gapless-audio']
+    )) as typeof import('./fixtures/gapless-audio');
+    const { mediaHeader, frame, concat } = (await import(
+      modules['gapless-ump']
+    )) as typeof import('./fixtures/gapless-ump');
+    const { createGaplessPlayback } = (await import(modules.controller)) as {
+      createGaplessPlayback(): {
+        status(): { event: string; successes: number };
+      };
+    };
+    const encoded: Uint8Array<ArrayBuffer> = await opus(seconds);
     const boundary = Math.min(50000, encoded.length - 1);
     const requests: string[] = [];
     const rawFetch = async (input: RequestInfo | URL) => {
@@ -287,15 +305,22 @@ test('real Opus prefixes bridge consecutive natural media ends through the origi
     queue.id = 'queue';
     document.body.append(queue);
     const model = { id: 'first' };
-    Object.assign(player, {
+    const preloads: { id: string; remaining: number; successes: number }[] = [];
+    const controls = Object.assign(player, {
       getVideoData: () => ({ video_id: model.id }),
       getCurrentTime: () =>
         model.id === 'first' ? 174 + video.currentTime : video.currentTime,
-      getDuration: () => (model.id === 'first' ? 200 : 26),
-      preloadVideoByPlayerVars: (vars: { video_id: string }) =>
-        fetch(
+      getDuration: () => (model.id === 'first' ? 200 : seconds),
+      preloadVideoByPlayerVars: (vars: { video_id: string }) => {
+        preloads.push({
+          id: vars.video_id,
+          remaining: controls.getDuration() - controls.getCurrentTime(),
+          successes: controller.status().successes,
+        });
+        return fetch(
           `https://r1.test.googlevideo.com/videoplayback?range=0-${boundary - 1}&itag=251&clen=${encoded.length}&rn=1&track=${vars.video_id}`,
-        ),
+        );
+      },
     });
     Object.assign(queue, {
       queue: {
@@ -337,9 +362,28 @@ test('real Opus prefixes bridge consecutive natural media ends through the origi
       video.play().catch(console.error);
     });
     Object.assign(window, {
-      harness: { controller, context, video, requests, rawFetch, nativeOpen },
+      harness: {
+        controller,
+        context,
+        video,
+        requests,
+        rawFetch,
+        nativeOpen,
+        preloads,
+      },
     });
-  }, modules);
+  }, options);
+  await expect
+    .poll(() => page.evaluate('harness.preloads.map(p => p.id)'), {
+      timeout: 18000,
+    })
+    .toEqual(['next', 'third']);
+  const third = await page.evaluate<{ remaining: number; successes: number }>(
+    'harness.preloads[1]',
+  );
+  expect(third.successes).toBe(1);
+  expect(third.remaining).toBeGreaterThan(2);
+  if (seconds === 13) expect(third.remaining).toBeLessThan(10);
   await expect
     .poll(() => page.evaluate('harness.controller.status().successes'), {
       timeout: 50000,
@@ -368,7 +412,7 @@ test('real Opus prefixes bridge consecutive natural media ends through the origi
   expect(result.fetchRestored).toBe(true);
   expect(result.xhrRestored).toBe(true);
   await page.evaluate('harness.controller.stop()');
-});
+}
 
 for (const explicitPause of [false, true]) {
   test(`delayed native source startup preserves the audible prefix and honors player pause (${explicitPause})`, async () => {

@@ -132,6 +132,15 @@ const seekTolerance = 0.02;
 const analysisFrames = 2048;
 const transitionTimeoutMs = 150000;
 const recoveryTimeoutMs = 1000;
+const preloadWindow = 42;
+
+function canPrepare(duration: number, position: number, windowSeconds: number) {
+  // A short track may spend its first five seconds or more in the previous
+  // handoff. Give it a late chance to preload, without changing long tracks.
+  const minimum = duration <= preloadWindow ? 2 : 10;
+  const remaining = duration - position;
+  return remaining > minimum && remaining <= windowSeconds;
+}
 
 function atSeekTarget(position: number, target: number) {
   // Allow ordinary media-time rounding, not a different requested position.
@@ -1121,8 +1130,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     )
       return;
     if (!nativeGraphs.has(video)) return;
-    const remaining = p.getDuration?.() - position;
-    if (!(remaining > 10 && remaining <= 44)) return;
+    if (!canPrepare(p.getDuration?.(), position, preloadWindow + 2)) return;
     const queue = document.querySelector<QueueView>('#queue')?.queue;
     const next = successor(queue, info.video_id);
     if (
@@ -2557,7 +2565,6 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     video.addEventListener('volumechange', onVolume);
     const timer = setInterval(() => {
       const track = label(p.getVideoData?.()?.video_id);
-      const remaining = p.getDuration() - p.getCurrentTime();
       adSeen ||= p?.classList.contains('ad-showing');
       if (track === 'next' && boundary == null) boundary = time();
       if (adSeen || p.querySelector('video') !== video) {
@@ -2607,8 +2614,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       if (
         preload == null &&
         track === 'current' &&
-        remaining > 10 &&
-        remaining <= 42
+        canPrepare(p.getDuration(), p.getCurrentTime(), preloadWindow)
       ) {
         const endpoint = next.navigationEndpoint?.watchEndpoint;
         const vars: {
