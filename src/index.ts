@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import url from 'node:url';
 
+import AppIcon from '@assets/icon.png?asset&asarUnpack';
 import ErrorHtmlAsset from '@assets/error.html?asset';
 import {
   enhanceWebRequest,
@@ -174,7 +175,7 @@ electronDebug({
   showDevTools: false, // Disable automatic devTools on new window
 });
 
-let icon = 'assets/icon.png';
+let icon = AppIcon;
 if (process.platform === 'win32') {
   icon = 'assets/generated/icons/win/icon.ico';
 } else if (process.platform === 'darwin') {
