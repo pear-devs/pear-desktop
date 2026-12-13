@@ -168,7 +168,7 @@ async function onApiLoaded() {
     'mousemove',
     (e) => {
       if (!e.isTrusted || !isFullscreen()) return;
-      const now = Date.now();
+      const now = performance.now();
       if (now - lastFullscreenMouseMove < 150) return;
       lastFullscreenMouseMove = now;
       const moviePlayer = document.querySelector('#movie_player');
