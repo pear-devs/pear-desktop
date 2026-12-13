@@ -1,9 +1,19 @@
-import { app } from 'electron';
+import { app, screen } from 'electron';
 
 import type { PictureInPicturePluginConfig } from './index';
 import type { BackendContext } from '@/types/contexts';
 
 let config: PictureInPicturePluginConfig;
+
+// The mini player borrows the fullscreen player page. Narrower than 325px the
+// player bar buttons overlap, and above a 615px wide page YouTube Music
+// switches the player bar back to its desktop layout (buttons overlap and the
+// "exit" button is hidden again).
+const PIP_MIN_SIDE = 325;
+const PIP_MAX_SIDE = 614;
+
+const delay = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export const onMainLoad = async ({
   window,
@@ -16,8 +26,12 @@ export const onMainLoad = async ({
   let originalSize: number[];
   let originalFullScreen: boolean;
   let originalMaximized: boolean;
+  let originalMinimumSize: number[];
+  let originalMaximumSize: number[];
   // true while this plugin moves/resizes the window itself
   let isSettingBounds = false;
+  // last page width the mini player was fitted to
+  let lastSide = 0;
 
   const pipPosition = () =>
     (config.savePosition && config['pip-position']) || [10, 10];
@@ -40,6 +54,10 @@ export const onMainLoad = async ({
 
       originalPosition = window.getPosition();
       originalSize = window.getSize();
+      originalMinimumSize = window.getMinimumSize();
+      originalMaximumSize = window.getMaximumSize();
+      window.setMinimumSize(PIP_MIN_SIDE, PIP_MIN_SIDE);
+      window.setMaximumSize(PIP_MAX_SIDE, PIP_MAX_SIDE);
 
       window.webContents.addListener('before-input-event', blockShortcutsInPiP);
 
@@ -57,6 +75,8 @@ export const onMainLoad = async ({
         window.setAlwaysOnTop(true, 'screen-saver', 1);
       }
     } else {
+      window.setMinimumSize(originalMinimumSize[0], originalMinimumSize[1]);
+      window.setMaximumSize(originalMaximumSize[0], originalMaximumSize[1]);
       window.webContents.removeListener(
         'before-input-event',
         blockShortcutsInPiP,
@@ -86,6 +106,77 @@ export const onMainLoad = async ({
     isSettingBounds = false;
 
     window.setWindowButtonVisibility?.(!isInPiP);
+
+    if (isInPiP) {
+      setTimeout(() => fitMiniPlayer(false), 150);
+    }
+  };
+
+  const getPage = () =>
+    window.webContents.executeJavaScript(
+      `(() => {
+        const video = document.querySelector('video');
+        return [innerWidth, innerHeight, !!video?.videoWidth];
+      })()`,
+    ) as Promise<[number, number, boolean]>;
+
+  // Songs without a video show the square album art: make the page square
+  // (the cover is cut or gets side bars otherwise), within the size limits and
+  // the screen, and keep the whole window on the screen. The page size is
+  // measured because the content size of this frameless window does not match
+  // it, and a few passes are needed for rounding at fractional scaling.
+  const fitMiniPlayer = async (afterUserResize: boolean) => {
+    if (!isInPiP) return;
+    isSettingBounds = true;
+    try {
+      let [pageWidth, pageHeight, hasVideo] = await getPage();
+      const workArea = screen.getDisplayMatching(window.getBounds()).workArea;
+
+      if (!hasVideo) {
+        let side = Math.max(pageWidth, pageHeight);
+        if (afterUserResize && lastSide) {
+          // follow the side the user changed the most
+          side =
+            Math.abs(pageWidth - lastSide) >= Math.abs(pageHeight - lastSide)
+              ? pageWidth
+              : pageHeight;
+        }
+        side = Math.max(
+          PIP_MIN_SIDE,
+          Math.min(side, PIP_MAX_SIDE, workArea.width, workArea.height),
+        );
+
+        for (let i = 0; i < 3 && isInPiP; i++) {
+          const dw = side - pageWidth;
+          const dh = side - pageHeight;
+          if (!dw && !dh) break;
+          const [width, height] = window.getSize();
+          window.setSize(width + dw, height + dh);
+          await delay(150);
+          [pageWidth, pageHeight] = await getPage();
+        }
+        lastSide = pageWidth;
+      }
+
+      if (!isInPiP) return;
+      const bounds = window.getBounds();
+      const area = screen.getDisplayMatching(bounds).workArea;
+      const x = Math.max(
+        area.x,
+        Math.min(bounds.x, area.x + area.width - bounds.width),
+      );
+      const y = Math.max(
+        area.y,
+        Math.min(bounds.y, area.y + area.height - bounds.height),
+      );
+      if (x !== bounds.x || y !== bounds.y) {
+        window.setPosition(x, y);
+      }
+    } catch {
+      // the page may be reloading; keep the window as it is
+    } finally {
+      isSettingBounds = false;
+    }
   };
 
   const blockShortcutsInPiP = (
@@ -118,6 +209,17 @@ export const onMainLoad = async ({
     if (isInPiP && !isSettingBounds) {
       const [x, y] = window.getPosition();
       setConfig({ 'pip-position': [x, y] });
+    }
+  });
+
+  // When the user finishes resizing, make it square again and save the result.
+  window.on('resized', async () => {
+    if (!isInPiP || isSettingBounds) return;
+    await fitMiniPlayer(true);
+    if (isInPiP) {
+      const [width, height] = window.getSize();
+      const [x, y] = window.getPosition();
+      setConfig({ 'pip-size': [width, height], 'pip-position': [x, y] });
     }
   });
 
