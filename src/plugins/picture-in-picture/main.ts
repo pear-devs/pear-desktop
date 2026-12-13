@@ -5,12 +5,14 @@ import type { BackendContext } from '@/types/contexts';
 
 let config: PictureInPicturePluginConfig;
 
-// The mini player borrows the fullscreen player page. Narrower than 325px the
-// player bar buttons overlap, and above a 615px wide page YouTube Music
-// switches the player bar back to its desktop layout (buttons overlap and the
-// "exit" button is hidden again).
+// The mini player borrows the fullscreen player page. Narrower than 325px
+// (page CSS pixels) the player bar buttons overlap, and above a 615px wide page
+// YouTube Music switches the player bar back to its desktop layout (buttons
+// overlap and the "exit" button is hidden again).
 const PIP_MIN_SIDE = 325;
 const PIP_MAX_SIDE = 614;
+// Linux has no `resized` event: treat a pause in resizing as its end.
+const RESIZE_SETTLE_MS = 300;
 
 const delay = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -28,10 +30,38 @@ export const onMainLoad = async ({
   let originalMaximized: boolean;
   let originalMinimumSize: number[];
   let originalMaximumSize: number[];
-  // true while this plugin moves/resizes the window itself
+  // true while this plugin moves/resizes the window itself (synchronous calls)
   let isSettingBounds = false;
-  // last page width the mini player was fitted to
+  // true while fitMiniPlayer runs (it awaits between its own resizes)
+  let isFitting = false;
+  // last side the mini player was fitted to, in window units
   let lastSide = 0;
+  let resizeSettleTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const setBoundsSilently = <T>(apply: () => T): T => {
+    isSettingBounds = true;
+    try {
+      return apply();
+    } finally {
+      isSettingBounds = false;
+    }
+  };
+
+  // Size limits of the mini player in window units (DIP): the page limits
+  // scaled by the zoom factor, capped by the work area on small displays.
+  const applyLimits = () => {
+    const zoom = window.webContents.getZoomFactor();
+    const area = screen.getDisplayMatching(window.getBounds()).workArea;
+    const max = Math.min(
+      Math.floor(PIP_MAX_SIDE * zoom),
+      area.width,
+      area.height,
+    );
+    const min = Math.min(Math.ceil(PIP_MIN_SIDE * zoom), max);
+    window.setMinimumSize(min, min);
+    window.setMaximumSize(max, max);
+    return { zoom, min, max };
+  };
 
   const pipPosition = () =>
     (config.savePosition && config['pip-position']) || [10, 10];
@@ -54,10 +84,11 @@ export const onMainLoad = async ({
 
       originalPosition = window.getPosition();
       originalSize = window.getSize();
+      // the size limits are applied by fitMiniPlayer, once the page is in
+      // fullscreen: shrinking the window before that switches the page to its
+      // narrow layout, which has no fullscreen button to enter the mini player
       originalMinimumSize = window.getMinimumSize();
       originalMaximumSize = window.getMaximumSize();
-      window.setMinimumSize(PIP_MIN_SIDE, PIP_MIN_SIDE);
-      window.setMaximumSize(PIP_MAX_SIDE, PIP_MAX_SIDE);
 
       window.webContents.addListener('before-input-event', blockShortcutsInPiP);
 
@@ -75,8 +106,11 @@ export const onMainLoad = async ({
         window.setAlwaysOnTop(true, 'screen-saver', 1);
       }
     } else {
-      window.setMinimumSize(originalMinimumSize[0], originalMinimumSize[1]);
-      window.setMaximumSize(originalMaximumSize[0], originalMaximumSize[1]);
+      clearTimeout(resizeSettleTimer);
+      setBoundsSilently(() => {
+        window.setMinimumSize(originalMinimumSize[0], originalMinimumSize[1]);
+        window.setMaximumSize(originalMaximumSize[0], originalMaximumSize[1]);
+      });
       window.webContents.removeListener(
         'before-input-event',
         blockShortcutsInPiP,
@@ -100,10 +134,10 @@ export const onMainLoad = async ({
 
     const [x, y] = isInPiP ? pipPosition() : originalPosition;
     const [w, h] = isInPiP ? pipSize() : originalSize;
-    isSettingBounds = true;
-    window.setPosition(x, y);
-    window.setSize(w, h);
-    isSettingBounds = false;
+    setBoundsSilently(() => {
+      window.setPosition(x, y);
+      window.setSize(w, h);
+    });
 
     window.setWindowButtonVisibility?.(!isInPiP);
 
@@ -125,37 +159,56 @@ export const onMainLoad = async ({
   // the screen, and keep the whole window on the screen. The page size is
   // measured because the content size of this frameless window does not match
   // it, and a few passes are needed for rounding at fractional scaling.
+  // Only the plugin's own resizes are not saved; a move by the user while this
+  // waits is saved as usual.
   const fitMiniPlayer = async (afterUserResize: boolean) => {
-    if (!isInPiP) return;
-    isSettingBounds = true;
+    if (!isInPiP || isFitting) return;
+    isFitting = true;
     try {
+      const { zoom, min, max } = setBoundsSilently(applyLimits);
       let [pageWidth, pageHeight, hasVideo] = await getPage();
-      const workArea = screen.getDisplayMatching(window.getBounds()).workArea;
+      // right after the window was resized the page can still report the old
+      // size: wait until it roughly matches the window
+      for (let i = 0; i < 10; i++) {
+        const [contentWidth, contentHeight] = window.getContentSize();
+        if (
+          Math.abs((pageWidth * zoom) - contentWidth) < 20 &&
+          Math.abs((pageHeight * zoom) - contentHeight) < 20
+        ) {
+          break;
+        }
+        await delay(50);
+        [pageWidth, pageHeight, hasVideo] = await getPage();
+      }
 
       if (!hasVideo) {
-        let side = Math.max(pageWidth, pageHeight);
+        // the page reports CSS pixels, the window uses DIPs
+        let width = pageWidth * zoom;
+        let height = pageHeight * zoom;
+        let side = Math.max(width, height);
         if (afterUserResize && lastSide) {
           // follow the side the user changed the most
           side =
-            Math.abs(pageWidth - lastSide) >= Math.abs(pageHeight - lastSide)
-              ? pageWidth
-              : pageHeight;
+            Math.abs(width - lastSide) >= Math.abs(height - lastSide)
+              ? width
+              : height;
         }
-        side = Math.max(
-          PIP_MIN_SIDE,
-          Math.min(side, PIP_MAX_SIDE, workArea.width, workArea.height),
-        );
+        side = Math.max(min, Math.min(side, max));
 
         for (let i = 0; i < 3 && isInPiP; i++) {
-          const dw = side - pageWidth;
-          const dh = side - pageHeight;
+          const dw = Math.round(side - width);
+          const dh = Math.round(side - height);
           if (!dw && !dh) break;
-          const [width, height] = window.getSize();
-          window.setSize(width + dw, height + dh);
+          const [windowWidth, windowHeight] = window.getSize();
+          setBoundsSilently(() =>
+            window.setSize(windowWidth + dw, windowHeight + dh),
+          );
           await delay(150);
           [pageWidth, pageHeight] = await getPage();
+          width = pageWidth * zoom;
+          height = pageHeight * zoom;
         }
-        lastSide = pageWidth;
+        lastSide = width;
       }
 
       if (!isInPiP) return;
@@ -170,12 +223,23 @@ export const onMainLoad = async ({
         Math.min(bounds.y, area.y + area.height - bounds.height),
       );
       if (x !== bounds.x || y !== bounds.y) {
-        window.setPosition(x, y);
+        setBoundsSilently(() => window.setPosition(x, y));
       }
     } catch {
       // the page may be reloading; keep the window as it is
     } finally {
-      isSettingBounds = false;
+      isFitting = false;
+    }
+  };
+
+  // After a resize by the user, make it square again and save the result.
+  const onUserResizeEnd = async () => {
+    if (!isInPiP || isFitting) return;
+    await fitMiniPlayer(true);
+    if (isInPiP) {
+      const [width, height] = window.getSize();
+      const [x, y] = window.getPosition();
+      setConfig({ 'pip-size': [width, height], 'pip-position': [x, y] });
     }
   };
 
@@ -212,21 +276,17 @@ export const onMainLoad = async ({
     }
   });
 
-  // When the user finishes resizing, make it square again and save the result.
-  window.on('resized', async () => {
-    if (!isInPiP || isSettingBounds) return;
-    await fitMiniPlayer(true);
-    if (isInPiP) {
-      const [width, height] = window.getSize();
-      const [x, y] = window.getPosition();
-      setConfig({ 'pip-size': [width, height], 'pip-position': [x, y] });
-    }
-  });
+  // `resized` (end of a resize by the user) exists on macOS and Windows only
+  window.on('resized', onUserResizeEnd);
 
   window.on('resize', () => {
     if (isInPiP && !isSettingBounds) {
       const [width, height] = window.getSize();
       setConfig({ 'pip-size': [width, height] });
+      if (process.platform === 'linux') {
+        clearTimeout(resizeSettleTimer);
+        resizeSettleTimer = setTimeout(onUserResizeEnd, RESIZE_SETTLE_MS);
+      }
     }
   });
 };
