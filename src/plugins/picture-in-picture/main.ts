@@ -34,8 +34,16 @@ export const onMainLoad = async ({
   let isSettingBounds = false;
   // true while fitMiniPlayer runs (it awaits between its own resizes)
   let isFitting = false;
-  // last side the mini player was fitted to, in window units
-  let lastSide = 0;
+  // counts mini player sessions: a fit of an earlier session stops
+  let pipSession = 0;
+  // the next fit to run once the active one is done (only one runs at a time)
+  let pendingFit: { session: number; afterUserResize: boolean } | undefined;
+  // the fit that runs now
+  let runningFit: { session: number; afterUserResize: boolean } | undefined;
+  // window size last set by this plugin in this session (updated only where
+  // the plugin changes the size): a resize by the user is compared with it to
+  // find the side the user changed
+  let lastFitSize: number[] | undefined;
   let resizeSettleTimer: ReturnType<typeof setTimeout> | undefined;
 
   const setBoundsSilently = <T>(apply: () => T): T => {
@@ -69,6 +77,7 @@ export const onMainLoad = async ({
 
   const togglePiP = () => {
     isInPiP = !isInPiP;
+    pipSession++;
     setConfig({ isInPiP });
 
     if (isInPiP) {
@@ -138,11 +147,13 @@ export const onMainLoad = async ({
       window.setPosition(x, y);
       window.setSize(w, h);
     });
+    lastFitSize = isInPiP ? window.getSize() : undefined;
 
     window.setWindowButtonVisibility?.(!isInPiP);
 
     if (isInPiP) {
-      setTimeout(() => fitMiniPlayer(false), 150);
+      const session = pipSession;
+      setTimeout(() => requestFit(session, false), 150);
     }
   };
 
@@ -159,17 +170,19 @@ export const onMainLoad = async ({
   // the screen, and keep the whole window on the screen. The page size is
   // measured because the content size of this frameless window does not match
   // it, and a few passes are needed for rounding at fractional scaling.
+  // Videos keep the normal size limits and are not squared.
   // Only the plugin's own resizes are not saved; a move by the user while this
   // waits is saved as usual.
-  const fitMiniPlayer = async (afterUserResize: boolean) => {
-    if (!isInPiP || isFitting) return;
-    isFitting = true;
-    try {
-      const { zoom, min, max } = setBoundsSilently(applyLimits);
+  const fitMiniPlayer = async (session: number, afterUserResize: boolean) => {
+    // a newer request (a user resize, or a new session) replaces this fit
+    const isStale = () => !isInPiP || session !== pipSession || !!pendingFit;
+    const zoom = window.webContents.getZoomFactor();
+
+    const measurePage = async () => {
       let [pageWidth, pageHeight, hasVideo] = await getPage();
       // right after the window was resized the page can still report the old
       // size: wait until it roughly matches the window
-      for (let i = 0; i < 10; i++) {
+      for (let i = 0; i < 10 && !isStale(); i++) {
         const [contentWidth, contentHeight] = window.getContentSize();
         if (
           Math.abs((pageWidth * zoom) - contentWidth) < 20 &&
@@ -180,22 +193,49 @@ export const onMainLoad = async ({
         await delay(50);
         [pageWidth, pageHeight, hasVideo] = await getPage();
       }
+      // the page reports CSS pixels, the window uses DIPs
+      return { width: pageWidth * zoom, height: pageHeight * zoom, hasVideo };
+    };
 
-      if (!hasVideo) {
-        // the page reports CSS pixels, the window uses DIPs
-        let width = pageWidth * zoom;
-        let height = pageHeight * zoom;
+    const page = await measurePage();
+    if (isStale()) return;
+
+    if (page.hasVideo) {
+      // the limits may be left from a song shown earlier in this session
+      setBoundsSilently(() => {
+        window.setMinimumSize(originalMinimumSize[0], originalMinimumSize[1]);
+        window.setMaximumSize(originalMaximumSize[0], originalMaximumSize[1]);
+      });
+    } else {
+      // the limits depend on the display: when the window ends up on another
+      // display (moved while this waits), fit again there
+      for (let round = 0; round < 3; round++) {
+        if (isStale()) return;
+        const displayId = screen.getDisplayMatching(window.getBounds()).id;
+        const sizeBefore = window.getSize();
+        // follow the side the user changed the most (decided before the limits
+        // can change the size)
+        const followWidth =
+          afterUserResize && lastFitSize
+            ? Math.abs(sizeBefore[0] - lastFitSize[0]) >=
+              Math.abs(sizeBefore[1] - lastFitSize[1])
+            : undefined;
+        const { min, max } = setBoundsSilently(applyLimits);
+        // applying the limits can resize the window
+        const sizeAfter = window.getSize();
+        if (sizeAfter[0] !== sizeBefore[0] || sizeAfter[1] !== sizeBefore[1]) {
+          lastFitSize = sizeAfter;
+        }
+        let { width, height } = await measurePage();
+        if (isStale()) return;
+
         let side = Math.max(width, height);
-        if (afterUserResize && lastSide) {
-          // follow the side the user changed the most
-          side =
-            Math.abs(width - lastSide) >= Math.abs(height - lastSide)
-              ? width
-              : height;
+        if (followWidth !== undefined) {
+          side = followWidth ? width : height;
         }
         side = Math.max(min, Math.min(side, max));
 
-        for (let i = 0; i < 3 && isInPiP; i++) {
+        for (let i = 0; i < 3; i++) {
           const dw = Math.round(side - width);
           const dh = Math.round(side - height);
           if (!dw && !dh) break;
@@ -203,45 +243,89 @@ export const onMainLoad = async ({
           setBoundsSilently(() =>
             window.setSize(windowWidth + dw, windowHeight + dh),
           );
+          // a user resize that replaces this fit starts from this size
+          lastFitSize = window.getSize();
           await delay(150);
-          [pageWidth, pageHeight] = await getPage();
+          const [pageWidth, pageHeight] = await getPage();
+          if (isStale()) return;
           width = pageWidth * zoom;
           height = pageHeight * zoom;
         }
-        lastSide = width;
-      }
 
-      if (!isInPiP) return;
-      const bounds = window.getBounds();
-      const area = screen.getDisplayMatching(bounds).workArea;
-      const x = Math.max(
-        area.x,
-        Math.min(bounds.x, area.x + area.width - bounds.width),
-      );
-      const y = Math.max(
-        area.y,
-        Math.min(bounds.y, area.y + area.height - bounds.height),
-      );
-      if (x !== bounds.x || y !== bounds.y) {
-        setBoundsSilently(() => window.setPosition(x, y));
+        if (screen.getDisplayMatching(window.getBounds()).id === displayId) {
+          break;
+        }
+        afterUserResize = false;
       }
-    } catch {
-      // the page may be reloading; keep the window as it is
+    }
+
+    if (isStale()) return;
+    const bounds = window.getBounds();
+    const area = screen.getDisplayMatching(bounds).workArea;
+    const x = Math.max(
+      area.x,
+      Math.min(bounds.x, area.x + area.width - bounds.width),
+    );
+    const y = Math.max(
+      area.y,
+      Math.min(bounds.y, area.y + area.height - bounds.height),
+    );
+    if (x !== bounds.x || y !== bounds.y) {
+      setBoundsSilently(() => window.setPosition(x, y));
+    }
+  };
+
+  // Fits run one at a time. A request made while a fit runs waits for it and
+  // makes it stop early. A fit that saves nothing (on open, or when media
+  // starts) keeps the save of a resize by the user that runs or waits in the
+  // same session; requests of an earlier session are dropped.
+  const requestFit = (session: number, afterUserResize: boolean) => {
+    if (!isInPiP || session !== pipSession) return;
+    if (
+      (pendingFit?.session === session && pendingFit.afterUserResize) ||
+      (runningFit?.session === session && runningFit.afterUserResize)
+    ) {
+      afterUserResize = true;
+    }
+    pendingFit = { session, afterUserResize };
+    if (!isFitting) runFits();
+  };
+
+  const runFits = async () => {
+    isFitting = true;
+    try {
+      while (pendingFit) {
+        const { session, afterUserResize } = pendingFit;
+        pendingFit = undefined;
+        if (!isInPiP || session !== pipSession) continue;
+        runningFit = { session, afterUserResize };
+        try {
+          await fitMiniPlayer(session, afterUserResize);
+        } catch {
+          // the page may be reloading; keep the window as it is
+        } finally {
+          runningFit = undefined;
+        }
+        // after a resize by the user, save the result (a newer request that
+        // replaced this fit saves its own)
+        if (
+          afterUserResize &&
+          !pendingFit &&
+          isInPiP &&
+          session === pipSession
+        ) {
+          const [width, height] = window.getSize();
+          const [x, y] = window.getPosition();
+          setConfig({ 'pip-size': [width, height], 'pip-position': [x, y] });
+        }
+      }
     } finally {
       isFitting = false;
     }
   };
 
   // After a resize by the user, make it square again and save the result.
-  const onUserResizeEnd = async () => {
-    if (!isInPiP || isFitting) return;
-    await fitMiniPlayer(true);
-    if (isInPiP) {
-      const [width, height] = window.getSize();
-      const [x, y] = window.getPosition();
-      setConfig({ 'pip-size': [width, height], 'pip-position': [x, y] });
-    }
-  };
+  const onUserResizeEnd = () => requestFit(pipSession, true);
 
   const blockShortcutsInPiP = (
     event: Electron.Event,
@@ -278,6 +362,12 @@ export const onMainLoad = async ({
 
   // `resized` (end of a resize by the user) exists on macOS and Windows only
   window.on('resized', onUserResizeEnd);
+
+  // a song can be followed by a video (or the other way round) while the mini
+  // player is open: fit again when media starts playing
+  window.webContents.on('media-started-playing', () => {
+    if (isInPiP) requestFit(pipSession, false);
+  });
 
   window.on('resize', () => {
     if (isInPiP && !isSettingBounds) {
