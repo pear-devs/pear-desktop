@@ -18,11 +18,29 @@ ytmusic-app-layout > #content {
   padding-top: var(--menu-bar-height, 36px);
 }
 
+/*
+ * YouTube Music scrolls `ytmusic-app #content`, not `ytmusic-app-layout`.
+ * Keep the scrollbar dark after the in-app menu moves the page scroll.
+ */
+ytmusic-app #content::-webkit-scrollbar,
 ytmusic-app-layout::-webkit-scrollbar {
   width: var(--ytmusic-scrollbar-width);
+  background-color: var(--titlebar-background-color, #030303);
 }
+ytmusic-app #content::-webkit-scrollbar-track,
+ytmusic-app-layout::-webkit-scrollbar-track {
+  background-color: transparent;
+}
+ytmusic-app #content::-webkit-scrollbar-thumb,
 ytmusic-app-layout::-webkit-scrollbar-thumb {
   background-color: rgb(126, 126, 126);
+  border-radius: 6px;
+}
+ytmusic-app #content::-webkit-scrollbar-button,
+ytmusic-app-layout::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 ytmusic-app-layout > [slot='nav-bar'],
