@@ -47,7 +47,12 @@ const panelStyle = cacheNoArgs(
     }
     &::-webkit-scrollbar-thumb {
       background-color: rgb(126, 126, 126);
-      border-radius: 4px;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      background-clip: content-box;
+    }
+    &::-webkit-scrollbar-thumb:hover {
+      background-color: rgb(160, 160, 160);
     }
     &::-webkit-scrollbar-button {
       display: none;
