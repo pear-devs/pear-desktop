@@ -20,8 +20,16 @@ Normal handoff requires 24 recent, unambiguous matches at advancing sample posit
 below 1.5 ms, and at least five seconds of prefix playback. The evidence window
 is 1.8 seconds at typical sample rates and grows with the analysis block interval
 at lower rates. If a repetitive passage leaves too little time for 24 matches,
-the last second of the prefix allows a tighter check. At least 12 consecutive
-blocks covering at least 480 ms must agree within 0.5 ms and advance together.
+the last second of the prefix allows a tighter check. One option requires 12
+consecutive blocks covering at least 480 ms to agree within 0.5 ms and advance
+together. After a verified source has completed its alignment seek, repeated
+audio can also contribute to a run of 12 blocks covering at least 480 ms if
+both live signals agree at zero lag. At least six advancing matches covering
+240 ms must establish the position again before the switch. These can span
+one ambiguous block if both signals still agree, both positions advance by
+two blocks across the gap, and the last two matches are consecutive.
+Repetition alone cannot open the native gate. If the prefix becomes ambiguous
+during the pending switch, disagreement between the live signals cancels it.
 After an alignment seek, the controller can recheck source identity alongside
 those matches. Identity must be confirmed before either gate can switch.
 Both gain gates are scheduled on the same audio clock. If native

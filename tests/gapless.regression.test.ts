@@ -1254,9 +1254,13 @@ for (const url of ['same', 'different'] as const) {
       .poll(() => page.evaluate('harness.snapshot().gate'), { timeout: 2200 })
       .toBe(1);
     expect(await page.evaluate('harness.model.seeks')).toEqual([]);
-    expect(await page.evaluate('harness.controller.status().reason')).toBe(
-      'native position unavailable',
-    );
+    expect(await page.evaluate('harness.controller.status()')).toMatchObject({
+      reason: 'native position unavailable',
+      nativeConfirmed: false,
+      seekPending: false,
+      heardSeconds: 12,
+      nativeSeconds: expect.any(Number),
+    });
   });
 }
 
@@ -1313,6 +1317,52 @@ test('a short shared opening cannot authorize recovery on an unrelated source', 
   expect(result.seeks).toEqual([]);
   expect(result.gate).toBe(0);
 });
+
+for (const [variation, rate] of [
+  ['consistent', 48000],
+  ['consistent', 24000],
+  ['short first run', 48000],
+  ['short second run', 48000],
+  ['drift', 48000],
+  ['drift', 24000],
+  ['expired', 48000],
+  ['mismatch', 48000],
+  ['waiting', 48000],
+  ['replacement', 48000],
+] as const) {
+  test(`sparse opening needs two consistent bursts before seeking (${variation}, ${rate} Hz)`, async () => {
+    await setup(undefined, rate);
+    const result = await page.evaluate((variation) => {
+      harness.end();
+      harness.next();
+      const { model } = harness;
+      model.clock = 6.25;
+      harness.feedIdentity('matches', variation === 'short first run' ? 2 : 3);
+      const before = harness.snapshot().seeks.length;
+      if (variation === 'waiting')
+        harness.video.dispatchEvent(new Event('waiting'));
+      if (variation === 'replacement') model.currentSrc = 'fixture:replaced';
+      if (variation === 'mismatch') {
+        const interval = 2048 / harness.context.sampleRate;
+        model.clock += interval;
+        model.mediaTime += interval;
+        harness.feedMatches(0, 1);
+      }
+      if (variation === 'expired') {
+        model.clock += 1.4;
+        model.mediaTime += 1.4;
+      }
+      // feedIdentity starts with 550 ms of inconclusive audio.
+      model.mediaTime += variation === 'drift' ? 0.6 : 0.55;
+      harness.feedIdentity('matches', variation === 'short second run' ? 2 : 3);
+      return { before, after: harness.snapshot() };
+    }, variation);
+    expect(result.before).toBe(0);
+    expect(result.after.seeks).toHaveLength(variation === 'consistent' ? 1 : 0);
+    expect(result.after.gate).toBe(0);
+    expect(result.after.pendingNativeOpen).toBe(false);
+  });
+}
 
 test('brief inconclusive windows do not erase advancing source evidence', async () => {
   await setup();
@@ -1802,6 +1852,110 @@ for (const variation of [
     );
     expect(result.after.gate).toBe(variation === 'continuous' ? 1 : 0);
     expect(result.after.prefixGate).toBe(variation === 'continuous' ? 0 : 1);
+  });
+}
+
+for (const variation of [
+  'verified',
+  'repetition only',
+  'short run',
+  'phase shift',
+  'silent after scheduling',
+  'inverted after scheduling',
+  'matching after scheduling',
+  'shared discontinuity',
+  'native discontinuity',
+  'two discontinuities',
+  'silence',
+  'callback gap',
+  'stall',
+  'seek',
+] as const) {
+  test(`paired alignment at the end of a repeated passage (${variation})`, async () => {
+    await setup();
+    const result = await page.evaluate((variation) => {
+      const interval = 2048 / harness.context.sampleRate;
+      const start = 10.8;
+      const repeat = variation === 'short run' ? 5 : 8;
+      const checkNext = variation.endsWith('after scheduling');
+      harness.repeatPassage(
+        10,
+        variation === 'repetition only' ? 12 : start - 0.2 + repeat * interval,
+      );
+      if (checkNext)
+        harness.repeatPassage(start - 0.2 + (repeat + 6) * interval, 12);
+      harness.end();
+      harness.next();
+      harness.model.clock = 5.7;
+      harness.feedIdentity();
+      harness.model.clock = 7;
+      harness.finishSeek();
+      harness.feedMatches(0, 1);
+      harness.nodes.find((node) => node.kind === 'delay')!.delayTime.value =
+        0.2;
+      const glitches =
+        variation === 'two discontinuities'
+          ? [2, 5]
+          : variation === 'shared discontinuity' ||
+              variation === 'native discontinuity'
+            ? [2]
+            : [];
+      const unique = 6 + glitches.length;
+      for (let i = 0; i < repeat + unique; i++) {
+        harness.model.clock =
+          start +
+          i * interval +
+          (variation === 'callback gap' && i >= repeat ? 0.1 : 0);
+        harness.model.playerTime = harness.model.clock;
+        if (glitches.includes(i - repeat)) {
+          harness.feedRepeatedQuantum(variation === 'native discontinuity');
+          continue;
+        }
+        const offset =
+          i === repeat - 2 && variation === 'silence'
+            ? null
+            : i < repeat && variation === 'phase shift'
+              ? 0.001
+              : 0;
+        harness.feedMatches(offset, 1);
+      }
+      const scheduled = harness.snapshot().pendingNativeOpen;
+      if (checkNext) {
+        harness.model.clock += interval;
+        harness.model.playerTime = harness.model.clock;
+        harness.feedMatches(
+          variation === 'silent after scheduling'
+            ? null
+            : variation === 'inverted after scheduling'
+              ? 0.002
+              : 0,
+          1,
+        );
+      }
+      if (variation === 'stall')
+        harness.video.dispatchEvent(new Event('waiting'));
+      if (variation === 'seek') harness.video.currentTime = 153;
+      harness.model.clock += 0.1;
+      return { scheduled, after: harness.snapshot() };
+    }, variation);
+    expect(result.scheduled).toBe(
+      variation.endsWith('after scheduling') ||
+        ['verified', 'shared discontinuity', 'stall', 'seek'].includes(
+          variation,
+        ),
+    );
+    expect(result.after.pendingNativeOpen).toBe(false);
+    if (variation === 'seek') {
+      expect(result.after.mediaTime).toBe(153);
+      expect(result.after.status.reason).toBe('external seek');
+    } else {
+      const switched =
+        variation === 'verified' ||
+        variation === 'shared discontinuity' ||
+        variation === 'matching after scheduling';
+      expect(result.after.gate).toBe(switched ? 1 : 0);
+      expect(result.after.prefixGate).toBe(switched ? 0 : 1);
+    }
   });
 }
 

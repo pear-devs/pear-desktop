@@ -6,6 +6,10 @@ export async function checkDelayedNativeStartup(
   pauseMs?: number,
   variation?:
     | 'late alignment'
+    | 'short prefix'
+    | 'delayed opening'
+    | 'sparse opening'
+    | 'quiet opening'
     | 'faster'
     | 'slower'
     | 'late pause'
@@ -110,12 +114,18 @@ export async function checkDelayedNativeStartup(
     variation === 'newer held seek' ||
     fragment != null;
   const lateAlignment = variation === 'late alignment';
+  const delayedOpening =
+    variation === 'delayed opening' ||
+    variation === 'sparse opening' ||
+    variation === 'quiet opening';
+  const shortPrefix = variation === 'short prefix';
+  const measureBoundary = lateAlignment || delayedOpening || shortPrefix;
   const nativeDuration =
     seekBeforePlaying || seekDuringLoad
       ? 173
       : heldReload
         ? 123
-        : lateAlignment
+        : measureBoundary
           ? 16
           : 12;
   Object.assign(player, {
@@ -140,17 +150,28 @@ export async function checkDelayedNativeStartup(
         })),
     },
   });
-  const context = new AudioContext(lateAlignment ? { sampleRate: 48000 } : {});
+  const context = new AudioContext(
+    measureBoundary ? { sampleRate: 48000 } : {},
+  );
   const createDelay = context.createDelay.bind(context);
   let delay: DelayNode | undefined;
   context.createDelay = (maximum) => (delay = createDelay(maximum));
   const buffer = context.createBuffer(
     1,
-    Math.round(context.sampleRate * (lateAlignment ? 10.233 : 12)),
+    Math.round(
+      context.sampleRate *
+        (shortPrefix
+          ? 8.853
+          : delayedOpening
+            ? 12.633
+            : lateAlignment
+              ? 10.233
+              : 12),
+    ),
     context.sampleRate,
   );
   const samples =
-    heldReload || lateAlignment
+    heldReload || measureBoundary
       ? new Float32Array(context.sampleRate * nativeDuration)
       : buffer.getChannelData(0);
   let seed = 23;
@@ -186,6 +207,15 @@ export async function checkDelayedNativeStartup(
     let noise = (seed / 0xffffffff - 0.5) * 12000 * level;
     if (lateAlignment && time >= 4 && time < 9.14)
       noise = 5000 * Math.sin(2 * Math.PI * 250 * time);
+    if (shortPrefix && (time < 0.92 || (time >= 5.2 && time < 8.23)))
+      noise = 5000 * Math.sin(2 * Math.PI * 250 * time);
+    // Short identifiable bursts separated by ambiguous audio. Both the
+    // prefix and the delayed native source play the exact same samples.
+    if (time < 7.55 && time % 0.85 >= 0.2) {
+      if (variation === 'sparse opening')
+        noise = 5000 * Math.sin(2 * Math.PI * 250 * time);
+      if (variation === 'quiet opening') noise = 0;
+    }
     const value = Math.round(
       pauseMs == null
         ? noise
@@ -194,7 +224,7 @@ export async function checkDelayedNativeStartup(
     samples[index] = value / 32768;
     view.setInt16(44 + index * 2, value, true);
   }
-  if (heldReload || lateAlignment)
+  if (heldReload || measureBoundary)
     buffer.copyToChannel(samples.subarray(0, buffer.length), 0);
   context.decodeAudioData = async () => buffer;
   window.fetch = async (input) => {
@@ -234,7 +264,7 @@ export async function checkDelayedNativeStartup(
   const wait = (ms: number) =>
     new Promise((resolve) => setTimeout(resolve, ms));
   const until = async (check: () => boolean, label: string) => {
-    const deadline = Date.now() + 12000;
+    const deadline = Date.now() + (delayedOpening ? 16000 : 12000);
     while (!check() && Date.now() < deadline) await wait(15);
     if (!check())
       throw Error(label + ': ' + JSON.stringify(controller.status()));
@@ -891,7 +921,10 @@ export async function checkDelayedNativeStartup(
   let resumeTimer: ReturnType<typeof setTimeout> | undefined;
   let loadingStarted: { wallTime: number; audioTime: number } | undefined;
   try {
-    const boundaryOutput = lateAlignment ? await recordOutput() : undefined;
+    const boundaryOutput = measureBoundary ? await recordOutput() : undefined;
+    const seeks: number[] = [];
+    if (shortPrefix)
+      video.addEventListener('seeking', () => seeks.push(video.currentTime));
     const loadingOutput =
       !explicitPause && pauseMs == null && variation == null
         ? await recordOutput()
@@ -914,7 +947,9 @@ export async function checkDelayedNativeStartup(
       };
     });
     await until(() => loadingStarted != null, 'No native source replacement');
-    const nativeStartAt = loadingStarted!.wallTime + 1200;
+    const nativeStartAt =
+      loadingStarted!.wallTime +
+      (shortPrefix ? 2320 : delayedOpening ? 6250 : 1200);
     // Discard the preceding track's samples from the analyser window.
     const freshBridgeAudioAt = context.currentTime + analyserWindow;
     let bridgeEnergy = 0;
@@ -970,18 +1005,22 @@ export async function checkDelayedNativeStartup(
     let continuity;
     if (boundaryOutput) {
       const start = loadingStarted!.audioTime;
-      await until(() => context.currentTime >= start + 11.5, 'No boundary PCM');
-      const pcm = await boundaryOutput.read(start + 9.25);
+      // Include both the earliest possible handoff after the sparse intro
+      // and the end of the decoded prefix.
+      const from = shortPrefix ? 3.6 : delayedOpening ? 7.75 : 9.25;
+      const to = shortPrefix ? 10.3 : delayedOpening ? 14.45 : 11.5;
+      await until(() => context.currentTime >= start + to, 'No boundary PCM');
+      const pcm = await boundaryOutput.read(start + from);
       const first = matchWaveform(
         samples,
         pcm.slice(0, 512),
-        9.25,
+        from,
         context.sampleRate,
       );
       const last = matchWaveform(
         samples,
         pcm.slice(-512),
-        11,
+        delayedOpening || shortPrefix ? video.currentTime : 11,
         context.sampleRate,
       );
       if (!first || !last)
@@ -990,6 +1029,8 @@ export async function checkDelayedNativeStartup(
       for (let i = 0; i + 128 <= pcm.length; i += 128)
         if (pcm.subarray(i, i + 128).every((v) => v === 0)) silentFrames += 128;
       continuity = {
+        seeks,
+        lastSeconds: last.at / context.sampleRate,
         silentFrames,
         extraFrames: pcm.length - 512 - (last.at - first.at),
         status: controller.status(),
@@ -1013,7 +1054,7 @@ export async function checkDelayedNativeStartup(
       await until(
         () =>
           !controller.status().active &&
-          (lateAlignment ||
+          (measureBoundary ||
             controller.status().successes === 1 ||
             (pauseMs != null &&
               controller.status().reason === 'native handoff interrupted')),
