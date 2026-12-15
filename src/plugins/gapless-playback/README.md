@@ -16,10 +16,15 @@ prefix and native audio share downstream audio-plugin connections. Global
 `AudioContext` prototypes are not replaced. No capture stream or second playback
 context is created, and the application's context is never closed by cleanup.
 
-Handoff requires 24 recent, unambiguous matches at advancing sample positions, an offset
+Normal handoff requires 24 recent, unambiguous matches at advancing sample positions, an offset
 below 1.5 ms, and at least five seconds of prefix playback. The evidence window
 is 1.8 seconds at typical sample rates and grows with the analysis block interval
-at lower rates. Both gain gates are scheduled on the same audio clock. If native
+at lower rates. If a repetitive passage leaves too little time for 24 matches,
+the last second of the prefix allows a tighter check. At least 12 consecutive
+blocks covering at least 480 ms must agree within 0.5 ms and advance together.
+After an alignment seek, the controller can recheck source identity alongside
+those matches. Identity must be confirmed before either gate can switch.
+Both gain gates are scheduled on the same audio clock. If native
 playback buffers, the controller discards earlier alignment evidence and waits
 for queued audio blocks to drain before comparing again. A pending switch is
 cancelled so the available prefix stays audible before the gate opens. Once the

@@ -416,6 +416,39 @@ async function checkConsecutiveTransitions(seconds: number) {
   await page.evaluate('harness.controller.stop()');
 }
 
+test('late alignment keeps PCM continuous across a 10.233-second prefix', async () => {
+  const fixture = 'http://127.0.0.1/gapless-audio-fixture';
+  await page.route(fixture, (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      body: '<title>Late alignment</title>',
+    }),
+  );
+  await page.goto(fixture);
+  const result = await page.evaluate(async (modules) => {
+    type Startup = typeof import('./fixtures/gapless-startup');
+    const url = modules['gapless-startup'];
+    const { checkDelayedNativeStartup } = (await import(url)) as Startup;
+    return (
+      await checkDelayedNativeStartup(
+        modules,
+        false,
+        undefined,
+        'late alignment',
+      )
+    ).continuity;
+  }, modules);
+  await test.info().attach('boundary-pcm', {
+    body: JSON.stringify(result),
+    contentType: 'application/json',
+  });
+  expect(result).toMatchObject({
+    silentFrames: 0,
+    status: { event: 'native-handoff', fallbacks: 0 },
+  });
+  expect(Math.abs(result!.extraFrames)).toBeLessThan(72);
+});
+
 for (const explicitPause of [false, true]) {
   test(`delayed native source startup preserves the audible prefix and honors player pause (${explicitPause})`, async () => {
     const fixture = 'http://127.0.0.1/gapless-audio-fixture';

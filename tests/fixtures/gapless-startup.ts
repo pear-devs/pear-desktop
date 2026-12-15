@@ -5,6 +5,7 @@ export async function checkDelayedNativeStartup(
   explicitPause: boolean,
   pauseMs?: number,
   variation?:
+    | 'late alignment'
     | 'faster'
     | 'slower'
     | 'late pause'
@@ -41,11 +42,21 @@ export async function checkDelayedNativeStartup(
     | 'decimal fragment startup'
     | 'repeated fragment startup',
 ) {
+  type Waveform = typeof import('../../src/plugins/gapless-playback/waveform');
   const { createGaplessPlayback } = await import(modules.controller);
   const { concat, frame, mediaHeader } = await import(modules['gapless-ump']);
   const { wav } = await import(modules['gapless-audio']);
-  const { matchWaveform } = await import(modules.waveform);
-  const controller = createGaplessPlayback();
+  const { matchWaveform } = (await import(modules.waveform)) as Waveform;
+  const controller = createGaplessPlayback() as {
+    status(): {
+      event: string;
+      active: boolean;
+      successes: number;
+      fallbacks: number;
+      [key: string]: unknown;
+    };
+    stop(): void;
+  };
   const player = document.createElement('div');
   player.id = 'movie_player';
   const video = document.createElement('video');
@@ -98,8 +109,15 @@ export async function checkDelayedNativeStartup(
     restartedCorrection ||
     variation === 'newer held seek' ||
     fragment != null;
+  const lateAlignment = variation === 'late alignment';
   const nativeDuration =
-    seekBeforePlaying || seekDuringLoad ? 173 : heldReload ? 123 : 12;
+    seekBeforePlaying || seekDuringLoad
+      ? 173
+      : heldReload
+        ? 123
+        : lateAlignment
+          ? 16
+          : 12;
   Object.assign(player, {
     getVideoData: () => ({ video_id: model.hasTrackId ? model.id : undefined }),
     getPlayerState: () => model.state,
@@ -122,18 +140,19 @@ export async function checkDelayedNativeStartup(
         })),
     },
   });
-  const context = new AudioContext();
+  const context = new AudioContext(lateAlignment ? { sampleRate: 48000 } : {});
   const createDelay = context.createDelay.bind(context);
   let delay: DelayNode | undefined;
   context.createDelay = (maximum) => (delay = createDelay(maximum));
   const buffer = context.createBuffer(
     1,
-    context.sampleRate * 12,
+    Math.round(context.sampleRate * (lateAlignment ? 10.233 : 12)),
     context.sampleRate,
   );
-  const samples = heldReload
-    ? new Float32Array(context.sampleRate * nativeDuration)
-    : buffer.getChannelData(0);
+  const samples =
+    heldReload || lateAlignment
+      ? new Float32Array(context.sampleRate * nativeDuration)
+      : buffer.getChannelData(0);
   let seed = 23;
   const nextBytes = new ArrayBuffer(44 + samples.length * 2),
     view = new DataView(nextBytes);
@@ -161,7 +180,12 @@ export async function checkDelayedNativeStartup(
       index < context.sampleRate * 0.6
         ? 0.2
         : 1;
-    const noise = (seed / 0xffffffff - 0.5) * 12000 * level;
+    // Allow initial alignment, then make individual blocks ambiguous until
+    // the last second of the prefix. Both sources contain the same signal.
+    const time = index / context.sampleRate;
+    let noise = (seed / 0xffffffff - 0.5) * 12000 * level;
+    if (lateAlignment && time >= 4 && time < 9.14)
+      noise = 5000 * Math.sin(2 * Math.PI * 250 * time);
     const value = Math.round(
       pauseMs == null
         ? noise
@@ -170,7 +194,8 @@ export async function checkDelayedNativeStartup(
     samples[index] = value / 32768;
     view.setInt16(44 + index * 2, value, true);
   }
-  if (heldReload) buffer.copyToChannel(samples.subarray(0, buffer.length), 0);
+  if (heldReload || lateAlignment)
+    buffer.copyToChannel(samples.subarray(0, buffer.length), 0);
   context.decodeAudioData = async () => buffer;
   window.fetch = async (input) => {
     const from = Number(
@@ -866,6 +891,7 @@ export async function checkDelayedNativeStartup(
   let resumeTimer: ReturnType<typeof setTimeout> | undefined;
   let loadingStarted: { wallTime: number; audioTime: number } | undefined;
   try {
+    const boundaryOutput = lateAlignment ? await recordOutput() : undefined;
     const loadingOutput =
       !explicitPause && pauseMs == null && variation == null
         ? await recordOutput()
@@ -941,6 +967,34 @@ export async function checkDelayedNativeStartup(
       },
       Math.max(0, nativeStartAt - performance.now()),
     );
+    let continuity;
+    if (boundaryOutput) {
+      const start = loadingStarted!.audioTime;
+      await until(() => context.currentTime >= start + 11.5, 'No boundary PCM');
+      const pcm = await boundaryOutput.read(start + 9.25);
+      const first = matchWaveform(
+        samples,
+        pcm.slice(0, 512),
+        9.25,
+        context.sampleRate,
+      );
+      const last = matchWaveform(
+        samples,
+        pcm.slice(-512),
+        11,
+        context.sampleRate,
+      );
+      if (!first || !last)
+        throw Error('Missing PCM on either side of the prefix end');
+      let silentFrames = 0;
+      for (let i = 0; i + 128 <= pcm.length; i += 128)
+        if (pcm.subarray(i, i + 128).every((v) => v === 0)) silentFrames += 128;
+      continuity = {
+        silentFrames,
+        extraFrames: pcm.length - 512 - (last.at - first.at),
+        status: controller.status(),
+      };
+    }
     const logicalPause =
       variation === 'player pause before native pause' ||
       variation === 'seek during player pause' ||
@@ -959,7 +1013,8 @@ export async function checkDelayedNativeStartup(
       await until(
         () =>
           !controller.status().active &&
-          (controller.status().successes === 1 ||
+          (lateAlignment ||
+            controller.status().successes === 1 ||
             (pauseMs != null &&
               controller.status().reason === 'native handoff interrupted')),
         'Native output did not take over',
@@ -979,6 +1034,7 @@ export async function checkDelayedNativeStartup(
     const pauseContinuity =
       pauseMs == null ? undefined : await measurePause(pauseMs);
     return {
+      continuity,
       pauseContinuity,
       pauseBeforeNativePause,
       nativePausedDuringLoading,

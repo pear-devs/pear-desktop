@@ -1263,7 +1263,9 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     let nativeOutputStarted = false;
     let nativeGateCursor: NativePosition | undefined;
     const alignedWindows: number[] = [];
-    let lastAlignedBlock: { prefix: number; native: number } | undefined;
+    let lastAlignedBlock:
+      | { prefix: number; native: number; tightRun: number }
+      | undefined;
     let sampleRate = 6000,
       stride = 1;
     let reference = new Float32Array();
@@ -1904,6 +1906,8 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         recoverPosition();
         return;
       }
+      const remaining = clip.duration - near;
+      const rechecking = seekDone && !recovery && !handoff && remaining <= 1.6;
       if (!nativeConfirmed) {
         measureNativeAudio(
           nativeProbe,
@@ -1915,11 +1919,20 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           sourceEvidence.count >= 6 &&
           sourceEvidence.at - sourceEvidence.firstAt >= 0.48 * sampleRate,
         );
-        if (nativeConfirmed) {
-          if (recovery) recoverPosition();
-          else startAlignmentSeek(near);
+        // After an alignment seek, re-check identity and alignment together
+        // near the end. Only compare fresh, independently verified blocks.
+        if (!rechecking) {
+          if (nativeConfirmed) {
+            if (recovery) recoverPosition();
+            else startAlignmentSeek(near);
+          }
+          return;
         }
-        return;
+        if (sourceEvidence?.time !== playbackTime) {
+          lastAlignedBlock = undefined;
+          alignedWindows.length = 0;
+          return;
+        }
       }
       if (recovery || startAlignmentSeek(near)) return;
       const a = match(sample(inputBuffer.getChannelData(0)), near);
@@ -1939,7 +1952,9 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         ) === 'mismatch'
       ) {
         nativeConfirmed = false;
-        invalidateAlignment();
+        // A waveform mismatch invalidates all evidence but doesn't itself
+        // queue stale audio like a seek, stall or source replacement.
+        invalidateAlignment(undefined, !rechecking);
       }
       if (handoff) {
         // Through bookkeeping, reject a fresh contradiction. After the gate
@@ -1978,12 +1993,28 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           playbackTime - alignedWindows[0] > evidenceWindow
         )
           alignedWindows.shift();
+        // If unique audio returns late, verify continuity while the prefix
+        // still covers the native output. Require both probes to advance by
+        // one block (within one render quantum) with a tighter offset.
+        const follows = (frames: number) => {
+          const advance = frames * stride;
+          return Math.abs(advance - analysisFrames) <= 128;
+        };
+        const previousRun =
+          lastAlignedBlock &&
+          lastAligned != null &&
+          playbackTime - lastAligned < 1.5 * analysisInterval &&
+          follows(a.at - lastAlignedBlock.prefix) &&
+          follows(b.at - lastAlignedBlock.native)
+            ? lastAlignedBlock.tightRun
+            : 0;
+        const tightRun = Math.abs(delta) < 0.0005 ? previousRun + 1 : 0;
         alignedWindows.push(playbackTime);
-        lastAlignedBlock = { prefix: a.at, native: b.at };
+        lastAlignedBlock = { prefix: a.at, native: b.at, tightRun };
+        if (!nativeConfirmed || near < 5 || remaining <= 0.22) return;
         if (
-          alignedWindows.length < 24 ||
-          near < 5 ||
-          near + 0.22 >= clip.duration
+          alignedWindows.length < 24 &&
+          (remaining > 1 || tightRun < 12 || tightRun * analysisInterval < 0.48)
         )
           return;
         const at = ctx.currentTime + 0.075;
@@ -1993,6 +2024,8 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
             differenceMs: Math.round(delta * 10000) / 10,
             handoffEpoch: Date.now() + 75,
             quality: Math.round(Math.min(a.quality, b.quality) * 100),
+            matches: alignedWindows.length,
+            tightRun,
           },
         };
         bridgeGate.gain.setValueAtTime(0, at);
@@ -2002,7 +2035,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       }
       alignedWindows.length = 0;
       lastAlignedBlock = undefined;
-      if (++corrections > 10) return;
+      if (!nativeConfirmed || ++corrections > 10) return;
       const requestedDelay = output.delay.delayTime.value + delta;
       if (requestedDelay >= 0 && requestedDelay < 1) {
         output.delay.delayTime.value = requestedDelay;
@@ -2230,13 +2263,13 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       }
     }
 
-    function invalidateAlignment(event?: Event) {
+    function invalidateAlignment(event?: Event, drain = true) {
       analysisReady = false;
       sourceEvidence = undefined;
       if (recovery?.probe) recovery.probe.verifiedAt = undefined;
       alignedWindows.length = 0;
       lastAlignedBlock = undefined;
-      if (monitor) drainOnResume = true;
+      if (monitor && drain) drainOnResume = true;
       if (!handoff) return;
       observeNativeOutput();
       if (nativeOutputStarted) {

@@ -1762,6 +1762,73 @@ test('a corrective seek can complete with both clocks already advancing', async 
   expect(await page.evaluate('harness.controller.status().fallbacks')).toBe(0);
 });
 
+for (const variation of [
+  'continuous',
+  'early',
+  'offset',
+  'silence',
+  'jump',
+  'stalled',
+  'too late',
+] as const) {
+  test(`late alignment requires a fresh uninterrupted run (${variation})`, async () => {
+    await prepareAlignmentSeek();
+    const result = await page.evaluate((variation) => {
+      harness.model.clock = 7;
+      harness.finishSeek();
+      harness.feedMatches(0, 1);
+      harness.model.clock =
+        variation === 'early' ? 9 : variation === 'too late' ? 11.4 : 10.8;
+      const interval = 2048 / harness.context.sampleRate;
+      const offset = variation === 'offset' ? 0.001 : 0;
+      harness.feedMatches(offset, 11);
+      const before = harness.snapshot().pendingNativeOpen;
+      harness.model.clock += interval;
+      if (variation === 'silence') {
+        harness.feedMatches(null, 1);
+        harness.model.clock += interval;
+      }
+      if (variation === 'jump') harness.model.clock += 0.15;
+      harness.feedMatches(offset, 1);
+      const scheduled = harness.snapshot().pendingNativeOpen;
+      if (variation === 'stalled')
+        harness.video.dispatchEvent(new Event('waiting'));
+      harness.model.clock += 0.1;
+      return { before, scheduled, after: harness.snapshot() };
+    }, variation);
+    expect(result.before).toBe(false);
+    expect(result.scheduled).toBe(
+      variation === 'continuous' || variation === 'stalled',
+    );
+    expect(result.after.gate).toBe(variation === 'continuous' ? 1 : 0);
+    expect(result.after.prefixGate).toBe(variation === 'continuous' ? 0 : 1);
+  });
+}
+
+test('late alignment waits for renewed source identity after a mismatch', async () => {
+  await prepareAlignmentSeek();
+  const gates = await page.evaluate(() => {
+    harness.model.clock = 7;
+    harness.finishSeek();
+    harness.feedMatches(0, 1);
+    harness.model.clock = 10.7;
+    harness.model.playerTime = 10.5;
+    harness.feedMatches(-4, 1);
+    const gates = [];
+    for (let i = 0; i < 13; i++) {
+      harness.model.clock += 2048 / harness.context.sampleRate;
+      harness.model.playerTime = harness.model.clock - 0.2;
+      harness.feedMatches(0, 1);
+      gates.push(harness.snapshot().pendingNativeOpen);
+    }
+    return gates;
+  });
+  // Twelve blocks pass the continuity check but their start positions only
+  // span 469 ms. The thirteenth also proves the required 480 ms of identity.
+  expect(gates.slice(0, 12)).not.toContain(true);
+  expect(gates[12]).toBe(true);
+});
+
 test('24 kHz playback has enough time to accumulate 24 valid processor blocks', async () => {
   const audioSampleRate = 24000;
   await prepareAlignmentSeek(audioSampleRate);
