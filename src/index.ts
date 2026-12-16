@@ -120,7 +120,8 @@ let disableHardwareAcceleration = config.get(
 // Linux specific fixes
 if (is.linux()) {
   process.env['PULSE_PROP_OVERRIDE_application.name'] ??= APPLICATION_NAME;
-  process.env['PULSE_PROP_OVERRIDE_application.icon_name'] ??= packageJson.name;
+  process.env['PULSE_PROP_OVERRIDE_application.icon_name'] ??=
+    process.env.FLATPAK_ID || packageJson.name;
 
   // Stops chromium from launching its own MPRIS service
   if (await config.plugins.isEnabled('shortcuts')) {
