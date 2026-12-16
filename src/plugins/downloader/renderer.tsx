@@ -45,17 +45,21 @@ export const onRendererLoad = ({
 
     if (!songMenu) return;
 
-    const videoId = getMenuVideoId(songMenu);
-    if (videoId && !isAlbumOrPlaylist(songMenu)) {
-      ipc.invoke('download-song', defaultConfig.url + '/watch?v=' + videoId);
-      return;
-    }
-
     let videoUrl = songMenu
       .querySelector(
         'ytmusic-menu-navigation-item-renderer[tabindex="0"] #navigation-endpoint',
       )
       ?.getAttribute('href');
+
+    const videoId = getMenuVideoId(songMenu);
+    if (
+      videoId &&
+      !isAlbumOrPlaylist(songMenu) &&
+      !videoUrl?.includes('?playlist=')
+    ) {
+      ipc.invoke('download-song', defaultConfig.url + '/watch?v=' + videoId);
+      return;
+    }
 
     if (!videoUrl) {
       for (const it of songMenu.querySelectorAll(
