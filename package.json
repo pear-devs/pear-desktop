@@ -137,7 +137,7 @@
     "electron-vite": "6.0.0",
     "eslint-plugin-perfectionist": "5.14.0",
     "eslint-plugin-solid": "0.20.1",
-    "glob": "14.0.6",
+    "glob": "14.0.7",
     "node-gyp": "13.2.0",
     "oxfmt": "0.78.0",
     "oxlint": "1.93.0",
