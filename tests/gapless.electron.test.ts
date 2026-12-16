@@ -348,6 +348,9 @@ test('SABR assembles only consecutive matching audio while a decode is pending',
 for (const scenario of [
   'batch',
   'cluster retry',
+  'successive clusters',
+  'tie with complete first',
+  'tie with complete last',
   'SABR then range',
   'range then SABR',
   'mutated row',
@@ -375,26 +378,64 @@ for (const scenario of [
         ).harness;
         const decodes: number[] = [];
         Object.assign(window, { decodes });
+        let full: AudioBuffer | undefined;
+        const release = new Promise<void>((resolve) =>
+          Object.assign(window, { releaseDecode: resolve }),
+        );
+        if (scenario.startsWith('tie')) {
+          const create = context.createBufferSource.bind(context);
+          let source: AudioBufferSourceNode | undefined;
+          context.createBufferSource = () => (source = create());
+          Object.assign(window, {
+            usesCompleteClip: () => {
+              video.dispatchEvent(new Event('ended'));
+              return !!full && source?.buffer === full;
+            },
+          });
+        }
         context.decodeAudioData = async (buffer) => {
           const length = buffer.byteLength;
+          if (
+            (scenario === 'tie with complete last' && length === 12000) ||
+            (scenario === 'tie with complete first' && length === 11000)
+          )
+            await release;
           // Leave the decoder busy while the parser receives the rest of the batch.
           await new Promise((resolve) => setTimeout(resolve, 20));
           decodes.push(length);
           if (scenario === 'cluster retry' && length === 24000)
             throw Error('Incomplete cluster');
+          if (
+            scenario === 'successive clusters' &&
+            [120000, 220000, 225000].includes(length)
+          )
+            throw Error('Incomplete cluster');
           const seconds =
-            scenario === 'batch' ? length / 8000 : length === 6500 ? 6.5 : 10;
-          return context.createBuffer(
+            scenario === 'successive clusters'
+              ? length / 10000
+              : scenario === 'batch'
+                ? length / 8000
+                : length === 6500
+                  ? 6.5
+                  : 10;
+          const decoded = context.createBuffer(
             1,
             context.sampleRate * seconds,
             context.sampleRate,
           );
+          if (length === 12000) full = decoded;
+          return decoded;
         };
         const part = (start: number, end: number, itag = 251, id = 'next') => {
           const bytes = new Uint8Array(end - start);
           if (!start) bytes.set([26, 69, 223, 163]);
           if (scenario === 'cluster retry' && start === 579)
             bytes.set([0x1f, 0x43, 0xb6, 0x75], 6500 - start);
+          if (scenario === 'successive clusters') {
+            for (const marker of [60000, 200000])
+              if (marker >= start && marker < end)
+                bytes.set([0x1f, 0x43, 0xb6, 0x75], marker - start);
+          }
           return concat(
             mediaHeader(id, start, itag),
             frame(21, [1, ...bytes]),
@@ -428,6 +469,20 @@ for (const scenario of [
           );
         } else if (scenario === 'cluster retry') {
           await send(concat(head, part(579, 12000), part(12000, 24000)));
+        } else if (scenario === 'successive clusters') {
+          await send(
+            concat(
+              head,
+              part(579, 40000),
+              part(40000, 120000),
+              part(120000, 220000),
+              part(220000, 225000),
+            ),
+          );
+        } else if (scenario.startsWith('tie')) {
+          network.continuation = response(part(5000, 12000));
+          await send(part(0, 5000), range);
+          await send(concat(head, part(579, 11000)));
         } else if (scenario === 'SABR then range') {
           network.continuation = response(part(5000, 12000));
           await send(head);
@@ -486,6 +541,22 @@ for (const scenario of [
         .poll(async () => (await read()).decodes)
         .toEqual([12000, 24000, 6500]);
       expect((await read()).status.seconds).toBe(10);
+    } else if (scenario === 'successive clusters') {
+      await expect
+        .poll(async () => (await read()).decodes)
+        .toEqual([40000, 120000, 60000, 220000, 200000, 225000]);
+      expect((await read()).status.seconds).toBe(20);
+    } else if (scenario.startsWith('tie')) {
+      await expect.poll(async () => (await read()).status.event).toBe('ready');
+      await page.evaluate('window.releaseDecode()');
+      await expect
+        .poll(async () => (await read()).decodes)
+        .toEqual(
+          scenario === 'tie with complete first'
+            ? [12000, 11000]
+            : [11000, 12000],
+        );
+      expect(await page.evaluate('window.usesCompleteClip()')).toBe(true);
     } else if (scenario.endsWith('range') || scenario.endsWith('SABR')) {
       if (scenario === 'range then SABR') {
         await expect.poll(async () => (await read()).requests).toBe(3);

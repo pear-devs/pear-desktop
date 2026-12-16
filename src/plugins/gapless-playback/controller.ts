@@ -1352,7 +1352,8 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         ended == null &&
         result.duration >= 6 &&
         result.duration <= 27 &&
-        result.duration > (clip?.duration ?? 0)
+        (result.duration > (clip?.duration ?? 0) ||
+          (complete && !completeClip && result.duration === clip?.duration))
       ) {
         clip = result;
         completeClip = complete;
@@ -1365,7 +1366,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       let sabrEnd = 0,
         decodedBytes = 0,
         decoding = false,
-        retriedDecode = false;
+        lastRetriedCut = 0;
       const parts = new Map<number, Uint8Array<ArrayBuffer>>();
 
       function retain(header: MediaRange) {
@@ -1439,8 +1440,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           acceptClip(result, !sabr && length === totalBytes);
         } catch {
           // A byte range can end inside a Cluster. Retry at the last Cluster boundary.
-          if (!retriedDecode && !terminal && ended == null) {
-            retriedDecode = true;
+          if (!terminal && ended == null) {
             const complete = new Uint8Array(length);
             let offset = 0;
             for (const chunk of chunks) {
@@ -1448,7 +1448,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
               offset += chunk.length;
             }
             let cut = 0;
-            for (let i = complete.length - 5; i >= first.bytes.length; i--) {
+            // A later boundary can recover a longer clip. Never retry the
+            // same truncated bytes twice, even if more of that Cluster arrives.
+            const minimum = Math.max(first.bytes.length, lastRetriedCut + 1);
+            for (let i = complete.length - 5; i >= minimum; i--) {
               if (
                 complete[i] === 0x1f &&
                 complete[i + 1] === 0x43 &&
@@ -1460,6 +1463,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
               }
             }
             if (cut) {
+              lastRetriedCut = cut;
               try {
                 const result = await ctx.decodeAudioData(
                   complete.slice(0, cut).buffer,
