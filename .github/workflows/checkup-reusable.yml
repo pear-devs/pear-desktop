@@ -1,0 +1,31 @@
+name: checkup-reusable
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  checkup:
+    name: checkup
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+      - name: Lint, format, typecheck
+        run: pnpm check
+      - name: Player-actions unit tests
+        run: pnpm exec playwright test src/plugins/player-actions
+      - name: Docs gate (when present)
+        run: |
+          if [ -f docs-check.mjs ]; then node docs-check.mjs; else echo "docs-check.mjs not present, skipping"; fi

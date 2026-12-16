@@ -13,31 +13,26 @@ files:
   - '!node_modules/**/*.ts'
 asarUnpack:
   - assets
-mac:
-  identity: null
-  target:
-    - target: dmg
-      arch:
-        - x64
-        - arm64
-  icon: assets/generated/icons/mac/icon.icon
-  compression: maximum
 win:
   icon: assets/generated/icons/win/icon.ico
   target:
     - target: nsis-web
       arch:
         - x64
-        - ia32
         - arm64
     - target: portable
       arch:
         - x64
-        - ia32
         - arm64
   compression: maximum
+  artifactName: "YouTube-Music-Setup-${version}.${ext}"
 nsisWeb:
   runAfterFinish: false
+publish:
+  provider: github
+  owner: nathwn12
+  repo: pear-slowed-reverb
+
 linux:
   icon: assets/generated/icons/png
   category: AudioVideo
@@ -50,7 +45,6 @@ linux:
       arch:
         - x64
         - arm64
-        - armv7l
     - target: flatpak
       arch:
         - x64
@@ -58,7 +52,6 @@ linux:
       arch:
         - x64
         - arm64
-        - armv7l
     - target: rpm
       arch:
         - x64
@@ -70,12 +63,10 @@ linux:
       arch:
         - x64
         - arm64
-        - armv7l
     - target: tar.gz
       arch:
         - x64
         - arm64
-        - armv7l
 appImage:
   description: "\u0059\u006f\u0075\u0054\u0075\u0062\u0065\u0020\u004d\u0075\u0073\u0069\u0063 Desktop App bundled with custom plugins"
   category: AudioVideo

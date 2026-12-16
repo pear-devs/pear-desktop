@@ -2,8 +2,7 @@ name: Build Pear Desktop
 
 on:
   push:
-    branches: [ main, master ]
-  pull_request:
+    branches: [ master ]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -19,10 +18,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
-
 env:
   NODE_VERSION: "24.x"
 
@@ -34,34 +29,31 @@ jobs:
     # the upstream-gated `pnpm release:*` steps below stay push-only.
     if: github.event_name != 'workflow_dispatch' && github.event.pull_request.draft == false
     name: Build Pear Desktop
-    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
-        os: [ macos-26-intel, ubuntu-latest, windows-latest ]
+        os: [ macos-26, ubuntu-latest, windows-latest ]
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
 
       - name: Install pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320
         with:
           version: 11
           run_install: false
 
       - name: Setup NodeJS
         if: startsWith(matrix.os, 'macOS') != true
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'pnpm'
 
       - name: Setup NodeJS for macOS
         if: startsWith(matrix.os, 'macOS')
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f
         with:
           node-version: ${{ env.NODE_VERSION }}
 
@@ -70,7 +62,7 @@ jobs:
 
       # Only vite build without release if it is a fork, or it is a pull-request
       - name: Vite Build
-        if: github.repository != 'pear-devs/pear-desktop' || github.event_name == 'pull_request'
+        if: github.repository == 'pear-devs/pear-desktop' && github.event_name == 'pull_request'
         run: |
           pnpm build
 
@@ -117,32 +109,30 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     name: Release Pear Desktop
-    timeout-minutes: 60
     # Upstream release only, and only from a push to master.
     if: github.event_name == 'push' && github.repository == 'pear-devs/pear-desktop' && github.ref == 'refs/heads/master'
     needs: build
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           fetch-depth: 0
-          persist-credentials: false
 
       - name: Install pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320
         with:
           version: 11
           run_install: false
 
       - name: Setup NodeJS
-        if: startsWith(runner.os, 'macOS') != true
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        if: startsWith(matrix.os, 'macOS') != true
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'pnpm'
 
       - name: Setup NodeJS for macOS
-        if: startsWith(runner.os, 'macOS')
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        if: startsWith(matrix.os, 'macOS')
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f
         with:
           node-version: ${{ env.NODE_VERSION }}
 
@@ -151,16 +141,16 @@ jobs:
 
       - name: Get version
         run: |
-          echo "VERSION_TAG=v$(node -pe "require('./package.json').version")" >> "$GITHUB_ENV"
+          echo "VERSION_TAG=v$(node -pe "require('./package.json').version")" >> $GITHUB_ENV
 
       - name: Check if version already exists in tags
         run: |
-          echo "VERSION_HASH=$(git rev-parse -q --verify "refs/tags/${VERSION_TAG}")" >> "$GITHUB_ENV"
-          echo "CHANGELOG_ANCHOR=${VERSION_TAG//./}" >> "$GITHUB_ENV"
+          echo "VERSION_HASH=$(git rev-parse -q --verify 'refs/tags/${{ env.VERSION_TAG }}')" >> $GITHUB_ENV
+          echo "CHANGELOG_ANCHOR=$(echo $VERSION_TAG | sed -e 's/\.//g')" >> $GITHUB_ENV
 
       - name: Fetch draft release
         if: ${{ env.VERSION_HASH == '' }}
-        uses: cardinalby/git-get-release-action@2ab178299eecb253f820dcf2cce11f62be1178f7
+        uses: cardinalby/git-get-release-action@cedef2faf69cb7c55b285bad07688d04430b7ada
         id: get_draft_release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -194,12 +184,19 @@ jobs:
 
       - name: Commit changelog
         if: ${{ env.VERSION_HASH == '' }}
-        uses: stefanzweifel/git-auto-commit-action@d0b01107b5db882071f96de5dd4b54961ea93f4c
+        uses: stefanzweifel/git-auto-commit-action@04702edda442b2e678b25b537cec683a1493fcb9
         with:
           commit_message: Update changelog for ${{ env.VERSION_TAG }}
           file_pattern: "changelog.md"
           commit_user_name: CI
           commit_user_email: th-ch@users.noreply.github.com
+
+      - name: Submit to winget
+        if: ${{ env.VERSION_HASH == '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run winget-submission.yml -f tag_name="$VERSION_TAG"
 
   # Manual, non-publishing release rehearsal for the fork. This is the only job
   # reachable from workflow_dispatch, and only for the authorized branch: any
@@ -213,16 +210,16 @@ jobs:
     name: Rehearsal (dry run, no publish)
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      github.repository == 'nathwn12/pear-desktop' &&
+      github.repository == 'nathwn12/pear-slowed-reverb' &&
       github.ref_type == 'branch' &&
-      github.ref_name == 'feat/pear-main' &&
+      github.ref_name == 'main' &&
       inputs.dry_run == true
     runs-on: windows-latest
     timeout-minutes: 90
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
 
@@ -244,7 +241,7 @@ jobs:
           if ($env:GITHUB_REF_NAME -ne 'feat/pear-main') {
             throw "Refusing to run: branch is '$env:GITHUB_REF_NAME', not the authorized feat/pear-main."
           }
-          if ($env:GITHUB_REPOSITORY -ne 'nathwn12/pear-desktop') {
+          if ($env:GITHUB_REPOSITORY -ne 'nathwn12/pear-slowed-reverb') {
             throw "Refusing to run on repository '$env:GITHUB_REPOSITORY'."
           }
           if ($env:DRY_RUN -ne 'true') {
@@ -263,8 +260,8 @@ jobs:
           $distScript = [string]$pkg.scripts.'dist:win'
           $releaseScript = [string]$pkg.scripts.'release:win'
 
-          if ($repository -ne 'nathwn12/pear-desktop') {
-            throw "package.json repository is '$repository', not the fork nathwn12/pear-desktop."
+          if ($repository -ne 'nathwn12/pear-slowed-reverb') {
+            throw "package.json repository is '$repository', not the fork nathwn12/pear-slowed-reverb."
           }
           if ($version -ne $env:EXPECTED_VERSION) {
             throw "package.json version '$version' does not match expected '$env:EXPECTED_VERSION'."
@@ -288,13 +285,13 @@ jobs:
           Write-Host 'Publishing: disabled (-p never); no GitHub token is present in this job.'
 
       - name: Install pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320
         with:
           version: 11
           run_install: false
 
       - name: Setup NodeJS
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'pnpm'
@@ -628,10 +625,10 @@ jobs:
 
           Write-Host "Verified $($artifacts.Count) produced files; manifest: $manifestPath"
           Write-Host "Installer: $($installer.Name) ($($installer.Length) bytes) sha256=$installerSha256 sha512=$installerSha512"
-          Write-Host "Updater packages verified: $($verifiedPackages.Count); app-update.yml files: $($appUpdateFiles.Count), all nathwn12/pear-desktop."
+          Write-Host "Updater packages verified: $($verifiedPackages.Count); app-update.yml files: $($appUpdateFiles.Count), all nathwn12/pear-slowed-reverb."
 
       - name: Upload rehearsal artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: pear-rehearsal-windows-${{ github.run_id }}-${{ github.run_attempt }}
           path: |

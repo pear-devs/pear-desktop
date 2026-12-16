@@ -37,6 +37,7 @@ export default createPlugin<
   renderer: {
     waiting: false,
     start() {
+      // Waits for pagechange
       this.onPageChange();
       this.observer = new MutationObserver(() => {
         this.onPageChange();
@@ -106,6 +107,7 @@ export default createPlugin<
         buttonContainer,
       );
 
+      //Finds the playlist
       const playlist =
         document.querySelector('ytmusic-playlist-shelf-renderer') ??
         document.querySelector(':nth-last-child(1 of ytmusic-shelf-renderer)');
@@ -114,6 +116,7 @@ export default createPlugin<
         return;
       }
 
+      // Adds an observer for every button, so it gets updated when one is clicked
       this.changeObserver?.disconnect();
 
       this.changeObserver = new MutationObserver(() => {
@@ -134,7 +137,7 @@ export default createPlugin<
       const listsLength = playlist.querySelectorAll(
         '#button-shape-dislike > button',
       ).length;
-      if (continuations.children.length === 0 && listsLength > 0) {
+      if (continuations.children.length == 0 && listsLength > 0) {
         const counts = {
           dislike: playlist?.querySelectorAll(
             '#button-shape-dislike > button[aria-pressed=true]',
@@ -154,7 +157,8 @@ export default createPlugin<
             case 'dislike':
               if (size > 0) {
                 setShowDislike(true);
-                setDislikeMaskSize(`100% ${100 - (size / listsLength) * 100}%`);
+                const percent = (size / listsLength) * 100;
+                setDislikeMaskSize(`100% ${100 - percent}%`);
               } else {
                 setShowDislike(false);
               }
@@ -162,9 +166,8 @@ export default createPlugin<
             case 'undislike':
               if (size > 0) {
                 setShowUnDislike(true);
-                setUnDislikeMaskSize(
-                  `100% ${100 - (size / listsLength) * 100}%`,
-                );
+                const percent = (size / listsLength) * 100;
+                setUnDislikeMaskSize(`100% ${100 - percent}%`);
               } else {
                 setShowUnDislike(false);
               }
@@ -172,7 +175,8 @@ export default createPlugin<
             case 'like':
               if (size > 0) {
                 setShowLike(true);
-                setLikeMaskSize(`100% ${100 - (size / listsLength) * 100}%`);
+                const percent = (size / listsLength) * 100;
+                setLikeMaskSize(`100% ${100 - percent}%`);
               } else {
                 setShowLike(false);
               }
@@ -180,7 +184,8 @@ export default createPlugin<
             case 'unlike':
               if (size > 0) {
                 setShowUnLike(true);
-                setUnLikeMaskSize(`100% ${100 - (size / listsLength) * 100}%`);
+                const percent = (size / listsLength) * 100;
+                setUnLikeMaskSize(`100% ${100 - percent}%`);
               } else {
                 setShowUnLike(false);
               }
@@ -225,7 +230,7 @@ export default createPlugin<
       }
     },
     applyToList(id: string, loader: HTMLElement) {
-      if (loader.children.length !== 0) return;
+      if (loader.children.length != 0) return;
       this.loadObserver?.disconnect();
       let playlistButtons: NodeListOf<HTMLElement> | undefined;
       const playlist =

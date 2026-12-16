@@ -26,8 +26,8 @@ import unhandled from 'electron-unhandled';
 import electronUpdater from 'electron-updater';
 import { deepEqual } from 'fast-equals';
 import { parse } from 'node-html-parser';
-import { languageResources } from 'virtual:i18n';
-import { allPlugins, mainPlugins } from 'virtual:plugins';
+import { languageCodes } from 'virtual:i18n';
+import { allPlugins, pluginIdsFor } from 'virtual:plugins';
 
 import * as config from '@/config';
 import { APPLICATION_NAME, loadI18n, setLanguage, t } from '@/i18n';
@@ -37,6 +37,7 @@ import {
   getAllLoadedMainPlugins,
   loadAllMainPlugins,
 } from '@/loader/main';
+import { getPluginStub } from '@/loader/plugin-metadata';
 import { refreshMenu, setApplicationMenu } from '@/menu';
 import musicPlayerCss from '@/music-player.css?inline';
 import { defaultAuthProxyConfig } from '@/plugins/auth-proxy-adapter/config';
@@ -47,6 +48,7 @@ import {
   handleProtocol,
   setupProtocolHandler,
 } from '@/providers/protocol-handler';
+import { createRendererWatchdog } from '@/providers/renderer-watchdog';
 import { setupSongInfo } from '@/providers/song-info';
 import { setUpTray } from '@/tray';
 import { LoggerPrefix } from '@/utils';
@@ -54,11 +56,13 @@ import { isTesting } from '@/utils/testing';
 
 import type { PluginConfig } from '@/types/plugins';
 
+// Catch errors and log them
 unhandled({
   logger: console.error,
   showDialog: false,
 });
 
+// Prevent window being garbage collected
 let mainWindow: Electron.BrowserWindow | null;
 electronUpdater.autoUpdater.autoDownload = false;
 
@@ -95,44 +99,35 @@ protocol.registerSchemesAsPrivileged([
   { scheme: 'mailto', privileges: { standard: true } },
 ]);
 
+// Ozone platform hint: Required for Wayland support
 app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
 
+// SharedArrayBuffer: Required for downloader (@ffmpeg/core-mt)
+// OverlayScrollbar: Required for overlay scrollbars
+// UseOzonePlatform: Required for Wayland support
+// WaylandWindowDecorations: Required for Wayland decorations
 app.commandLine.appendSwitch(
   'enable-features',
   'OverlayScrollbar,SharedArrayBuffer,UseOzonePlatform,WaylandWindowDecorations',
 );
 
+// Disable Fluent Scrollbar (for OverlayScrollbar)
 const disabledFeatures = ['FluentScrollbar'];
-let disableHardwareAcceleration = config.get(
+const disableHardwareAcceleration = config.get(
   'options.disableHardwareAcceleration',
 );
-
-if (is.linux()) {
-  if (await config.plugins.isEnabled('shortcuts')) {
-    disabledFeatures.push('MediaSessionService');
-  }
-
-  // https://github.com/electron/electron/issues/15947
-  if (await config.plugins.isEnabled('transparent-player')) {
-    disableHardwareAcceleration = true;
-    app.commandLine.appendSwitch('enable-transparent-visuals');
-    app.commandLine.appendSwitch('enable-unsafe-swiftshader');
-  }
-
-  app.setName(
-    'com.github.th-ch.\u0079\u006f\u0075\u0074\u0075\u0062\u0065\u002d\u006d\u0075\u0073\u0069\u0063',
-  );
-  app.commandLine.appendSwitch(
-    'class',
-    'com.github.th-ch.\u0079\u006f\u0075\u0074\u0075\u0062\u0065\u002d\u006d\u0075\u0073\u0069\u0063',
-  );
-}
 
 if (disableHardwareAcceleration) {
   if (is.dev()) console.log('Disabling hardware acceleration');
   app.disableHardwareAcceleration();
 }
 
+// Keep the renderer at full speed while it is backgrounded or occluded
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+
+// Apply disabled features
 app.commandLine.appendSwitch('disable-features', disabledFeatures.join(','));
 
 if (config.get('options.proxy')) {
@@ -140,6 +135,7 @@ if (config.get('options.proxy')) {
 
   let proxyToUse = '';
   if (authProxyEnabled) {
+    // Use proxy from Auth-Proxy-Adapter plugin
     const authProxyConfig = deepmerge(
       defaultAuthProxyConfig,
       config.get('plugins.auth-proxy-adapter') ?? {},
@@ -148,47 +144,51 @@ if (config.get('options.proxy')) {
     const { hostname, port } = authProxyConfig;
     proxyToUse = `socks5://${hostname}:${port}`;
   } else if (config.get('options.proxy')) {
+    // Use global proxy settings
     proxyToUse = config.get('options.proxy');
   }
   console.log(LoggerPrefix, `Using proxy: ${proxyToUse}`);
   app.commandLine.appendSwitch('proxy-server', proxyToUse);
 }
 
+// Adds debug features like hotkeys for triggering dev tools and reload
 electronDebug({
   showDevTools: false, // Disable automatic devTools on new window
 });
 
-let icon = 'assets/icon.png';
-if (process.platform === 'win32') {
-  icon = 'assets/generated/icons/win/icon.ico';
-} else if (process.platform === 'darwin') {
-  icon = 'assets/generated/icons/mac/icon.icns';
-}
+const icon = 'assets/generated/icons/win/icon.ico';
 
 function onClosed() {
+  // Dereference the window
+  // For multiple Windows store them in an array
   mainWindow = null;
 }
 
-ipcMain.handle('peard:get-main-plugin-names', async () =>
-  Object.keys(await mainPlugins()),
-);
+ipcMain.handle('peard:get-main-plugin-names', () => pluginIdsFor('backend'));
 
-const initHook = async (win: BrowserWindow) => {
-  const allPluginStubs = await allPlugins();
-
+const initHook = (win: BrowserWindow) => {
+  // Resolved lazily: nothing here may evaluate a plugin module before the page
+  // starts loading.
   ipcMain.handle(
     'peard:get-config',
-    (_, id: string) =>
+    async (_, id: string) =>
       deepmerge(
-        allPluginStubs[id].config ?? { enabled: false },
+        (await getPluginStub(id))?.config ?? { enabled: false },
         config.get(`plugins.${id}`) ?? {},
       ) as PluginConfig,
   );
-  ipcMain.handle('peard:set-config', (_, name: string, obj: object) =>
-    config.setPartial(`plugins.${name}`, obj, allPluginStubs[name].config),
+  ipcMain.handle('peard:set-config', async (_, name: string, obj: object) =>
+    config.setPartial(
+      `plugins.${name}`,
+      obj,
+      (await getPluginStub(name))?.config,
+    ),
   );
 
-  config.watch((newValue, oldValue) => {
+  const onConfigChange = async (
+    newValue: Record<string, unknown> | undefined,
+    oldValue: Record<string, unknown> | undefined,
+  ) => {
     const newPluginConfigList = (newValue?.plugins ?? {}) as Record<
       string,
       unknown
@@ -198,13 +198,14 @@ const initHook = async (win: BrowserWindow) => {
       unknown
     >;
 
-    Object.entries(newPluginConfigList).forEach(([id, newPluginConfig]) => {
+    for (const [id, newPluginConfig] of Object.entries(newPluginConfigList)) {
       const isEqual = deepEqual(oldPluginConfigList[id], newPluginConfig);
 
       if (!isEqual) {
         const oldConfig = oldPluginConfigList[id] as PluginConfig;
+        const pluginStub = await getPluginStub(id);
         const config = deepmerge(
-          allPluginStubs[id].config ?? { enabled: false },
+          pluginStub?.config ?? { enabled: false },
           newPluginConfig ?? {},
         ) as PluginConfig;
 
@@ -219,7 +220,7 @@ const initHook = async (win: BrowserWindow) => {
             forceUnloadMainPlugin(id, win);
           }
 
-          if (allPluginStubs[id]?.restartNeeded) {
+          if (pluginStub?.restartNeeded) {
             showNeedToRestartDialog(id);
           }
         }
@@ -236,6 +237,15 @@ const initHook = async (win: BrowserWindow) => {
 
         win.webContents.send('config-changed', id, config);
       }
+    }
+  };
+
+  config.watch((newValue, oldValue) => {
+    onConfigChange(
+      newValue as Record<string, unknown> | undefined,
+      oldValue,
+    ).catch((error) => {
+      console.error(LoggerPrefix, error);
     });
   });
 };
@@ -274,6 +284,7 @@ const showNeedToRestartDialog = async (id: string) => {
         break;
       }
 
+      // Ignore
       default: {
         break;
       }
@@ -283,6 +294,7 @@ const showNeedToRestartDialog = async (id: string) => {
 
 function initTheme(win: BrowserWindow) {
   injectCSS(win.webContents, musicPlayerCss);
+  // Load user CSS
   const themes: string[] = config.get('options.themes');
   if (Array.isArray(themes)) {
     for (const cssFile of themes) {
@@ -322,20 +334,11 @@ async function createMainWindow() {
   };
 
   const decorations: Partial<BrowserWindowConstructorOptions> = {
-    frame: !is.macOS() && !useInlineMenu,
+    frame: !useInlineMenu,
     titleBarOverlay: defaultTitleBarOverlayOptions,
-    titleBarStyle: useInlineMenu
-      ? 'hidden'
-      : is.macOS()
-        ? 'hiddenInset'
-        : 'default',
+    titleBarStyle: useInlineMenu ? 'hidden' : 'default',
     autoHideMenuBar: config.get('options.hideMenu'),
   };
-
-  if (is.linux() && useInlineMenu) {
-    delete decorations.titleBarOverlay;
-    delete decorations.titleBarStyle;
-  }
 
   const electronWindowSettings: Electron.BrowserWindowConstructorOptions = {
     icon,
@@ -348,9 +351,17 @@ async function createMainWindow() {
     webPreferences: {
       contextIsolation: true,
       preload: path.join(__dirname, '..', 'preload', 'preload.cjs'),
+      // Keep audio/visual work running while the window is hidden or occluded
+      backgroundThrottling: false,
+      // The app never uses the spell checker; skip downloading dictionaries
+      spellcheck: false,
+      // Ship V8 code cache so cold starts do not re-compile the renderer bundle
+      v8CacheOptions: 'code',
       ...(isTesting()
         ? undefined
         : {
+            // Sandbox is only enabled in tests for now
+            // See https://www.electronjs.org/docs/latest/tutorial/sandbox#preload-scripts
             sandbox: false,
           }),
     },
@@ -359,7 +370,7 @@ async function createMainWindow() {
 
   const win = new BrowserWindow(electronWindowSettings);
 
-  await initHook(win);
+  initHook(win);
   initTheme(win);
 
   await loadAllMainPlugins(win);
@@ -370,21 +381,24 @@ async function createMainWindow() {
     const display = screen.getDisplayNearestPoint(windowPosition);
     const primaryDisplay = screen.getPrimaryDisplay();
 
-    const scaleFactor = is.windows()
-      ? primaryDisplay.scaleFactor / display.scaleFactor
-      : 1;
+    const scaleFactor = primaryDisplay.scaleFactor / display.scaleFactor;
     const scaledWidth = Math.floor(windowSize.width * scaleFactor);
     const scaledHeight = Math.floor(windowSize.height * scaleFactor);
 
     const scaledX = windowX;
     const scaledY = windowY;
+    const halfWidth = scaledWidth / 2;
+    const halfHeight = scaledHeight / 2;
+    const scaledCenterX = scaledX + halfWidth;
+    const scaledCenterY = scaledY + halfHeight;
 
     if (
-      scaledX + scaledWidth / 2 < display.bounds.x - 8 || // Left
-      scaledX + scaledWidth / 2 > display.bounds.x + display.bounds.width || // Right
+      scaledCenterX < display.bounds.x - 8 || // Left
+      scaledCenterX > display.bounds.x + display.bounds.width || // Right
       scaledY < display.bounds.y - 8 || // Top
-      scaledY + scaledHeight / 2 > display.bounds.y + display.bounds.height // Bottom
+      scaledCenterY > display.bounds.y + display.bounds.height // Bottom
     ) {
+      // Window is offscreen
       if (is.dev()) {
         console.warn(
           LoggerPrefix,
@@ -465,6 +479,8 @@ async function createMainWindow() {
     showUnresponsiveDialog(win, details);
   });
 
+  attachRendererWatchdog(win);
+
   win.once('ready-to-show', () => {
     if (config.get('options.appVisible')) {
       win.show();
@@ -487,6 +503,7 @@ async function createMainWindow() {
   win.webContents.on('will-redirect', (event) => {
     const url = URL.parse(event.url);
 
+    // Workarounds for regions where YTM is restricted
     if (
       url &&
       url.hostname.endsWith('\u0079\u006f\u0075\u0074\u0075\u0062\u0065.com') &&
@@ -507,25 +524,16 @@ async function createMainWindow() {
 
 app.once('browser-window-created', (_event, win) => {
   if (config.get('options.overrideUserAgent')) {
+    // User agents are from https://developers.whatismybrowser.com/useragents/explore/
     const originalUserAgent = win.webContents.userAgent;
-    const userAgents = {
-      mac: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.152 Safari/537.36',
-      windows:
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.152 Safari/537.36',
-      linux:
-        'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.152 Safari/537.36',
-    };
-
-    const updatedUserAgent = is.macOS()
-      ? userAgents.mac
-      : is.windows()
-        ? userAgents.windows
-        : userAgents.linux;
+    const updatedUserAgent =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.152 Safari/537.36';
 
     win.webContents.userAgent = updatedUserAgent;
     app.userAgentFallback = updatedUserAgent;
 
     win.webContents.session.webRequest.onBeforeSendHeaders((details, cb) => {
+      // This will only happen if login failed, and "retry" was pressed
       if (
         win.webContents.getURL().startsWith('https://accounts.google.com') &&
         details.url.startsWith('https://accounts.google.com')
@@ -573,6 +581,7 @@ app.once('browser-window-created', (_event, win) => {
         // Workaround for #2435
         !URL.parse(validatedURL)?.hostname?.includes('doubleclick.net')
       ) {
+        // -3 is a false positive
         win.webContents.send('log', log);
         win.webContents.loadFile(ErrorHtmlAsset);
       }
@@ -594,14 +603,15 @@ app.once('browser-window-created', (_event, win) => {
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
+  app.quit();
 
+  // Unregister all shortcuts.
   globalShortcut.unregisterAll();
 });
 
 app.on('activate', async () => {
+  // On OS X it's common to re-create a window in the app when the
+  // dock icon is clicked and there are no other windows open.
   if (mainWindow === null) {
     mainWindow = await createMainWindow();
   } else if (!mainWindow.isVisible()) {
@@ -609,23 +619,24 @@ app.on('activate', async () => {
   }
 });
 
-const getDefaultLocale = async (locale: string) =>
-  Object.keys(await languageResources()).includes(locale) ? locale : null;
+const getDefaultLocale = (locale: string) =>
+  languageCodes.includes(locale) ? locale : null;
 
 app.whenReady().then(async () => {
   if (!config.get('options.language')) {
-    const locale = await getDefaultLocale(app.getLocale());
+    const locale = getDefaultLocale(app.getLocale());
     if (locale) {
       config.set('options.language', locale);
     }
   }
 
-  await loadI18n().then(async () => {
+  await loadI18n(config.get('options.language') ?? 'en').then(async () => {
     await setLanguage(config.get('options.language') ?? 'en');
     console.log(LoggerPrefix, t('main.console.i18n.loaded'));
   });
 
   if (config.get('options.autoResetAppCache')) {
+    // Clear cache after 20s
     const clearCacheTimeout = setTimeout(() => {
       if (is.dev()) {
         console.log(
@@ -639,12 +650,14 @@ app.whenReady().then(async () => {
     }, 20_000);
   }
 
+  // Register appID on windows
   if (is.windows()) {
     const appID =
       'com.github.th-ch.\u0079\u006f\u0075\u0074\u0075\u0062\u0065\u002d\u006d\u0075\u0073\u0069\u0063';
     app.setAppUserModelId(appID);
     const appLocation = process.execPath;
     const appData = app.getPath('appData');
+    // Check shortcut validity if not in dev mode / running portable app
     if (
       !is.dev() &&
       !appLocation.startsWith(path.join(appData, '..', 'Local', 'Temp'))
@@ -658,6 +671,7 @@ app.whenReady().then(async () => {
         `${APPLICATION_NAME}.lnk`,
       );
       try {
+        // Check if shortcut is registered and valid
         const shortcutDetails = shell.readShortcutLink(shortcutPath); // Throw error if it doesn't exist yet
         if (
           shortcutDetails.target !== appLocation ||
@@ -667,6 +681,7 @@ app.whenReady().then(async () => {
           throw 'needUpdate';
         }
       } catch (error) {
+        // If not valid -> Register shortcut
         shell.writeShortcutLink(
           shortcutPath,
           error === 'needUpdate' ? 'update' : 'create',
@@ -682,7 +697,10 @@ app.whenReady().then(async () => {
   }
 
   ipcMain.on('get-renderer-script', (event) => {
+    // Inject index.html file as string using insertAdjacentHTML
+    // In dev mode, get string from process.env.VITE_DEV_SERVER_URL, else use fs.readFileSync
     if (is.dev() && process.env.ELECTRON_RENDERER_URL) {
+      // HACK: to make vite work with electron renderer (supports hot reload)
       event.returnValue = [
         null,
         `
@@ -746,9 +764,9 @@ app.whenReady().then(async () => {
         );
       }
 
-      const parts = decodeURIComponent(command).split(' ');
+      const splited = decodeURIComponent(command).split(' ');
 
-      handleProtocol(parts.shift()!, ...parts);
+      handleProtocol(splited.shift()!, ...splited);
       return;
     }
 
@@ -767,6 +785,7 @@ app.whenReady().then(async () => {
     mainWindow.focus();
   });
 
+  // Autostart at login
   app.setLoginItemSettings({
     openAtLogin: config.get('options.startAtLogin'),
   });
@@ -778,7 +797,7 @@ app.whenReady().then(async () => {
     }, 2000);
     electronUpdater.autoUpdater.on('update-available', () => {
       const downloadLink =
-        'https://github.com/pear-devs/pear-desktop/releases/latest';
+        'https://github.com/nathwn12/pear-slowed-reverb/releases/latest';
       const dialogOptions: Electron.MessageBoxOptions = {
         type: 'info',
         buttons: [
@@ -802,11 +821,13 @@ app.whenReady().then(async () => {
 
       dialogPromise.then((dialogOutput) => {
         switch (dialogOutput.response) {
+          // Download
           case 1: {
             shell.openExternal(downloadLink);
             break;
           }
 
+          // Disable updates
           case 2: {
             config.set('options.autoUpdates', false);
             break;
@@ -829,17 +850,14 @@ app.whenReady().then(async () => {
     config.set('options.hideMenuWarned', true);
   }
 
-  if (is.macOS() && !config.get('options.appVisible')) {
-    app.dock?.hide();
-  }
-
   let forceQuit = false;
   app.on('before-quit', () => {
     forceQuit = true;
   });
 
-  if (is.macOS() || config.get('options.tray')) {
+  if (config.get('options.tray')) {
     mainWindow.on('close', (event) => {
+      // Hide the window instead of quitting (quit is available in tray options)
       if (!forceQuit) {
         event.preventDefault();
         mainWindow!.hide();
@@ -848,9 +866,29 @@ app.whenReady().then(async () => {
   }
 });
 
+/**
+ * Reports a stuck renderer to the existing dialog. Nothing here samples memory
+ * or reloads a window: a reload discards the queue and playback state, so
+ * restarting stays the explicit choice offered by the dialog.
+ */
+function attachRendererWatchdog(win: BrowserWindow) {
+  const watchdog = createRendererWatchdog({
+    notifyUnresponsive: () => showUnresponsiveDialog(win),
+    log: (message) => console.warn(LoggerPrefix, message),
+  });
+
+  win.on('unresponsive', () => {
+    watchdog.handleUnresponsive();
+  });
+
+  win.webContents.on('did-finish-load', () => {
+    watchdog.markRendererGeneration();
+  });
+}
+
 function showUnresponsiveDialog(
   win: BrowserWindow,
-  details: Electron.RenderProcessGoneDetails,
+  details?: Electron.RenderProcessGoneDetails,
 ) {
   if (details) {
     console.error(
@@ -892,13 +930,18 @@ function showUnresponsiveDialog(
 function removeContentSecurityPolicy(
   betterSession: BetterSession = session.defaultSession as BetterSession,
 ) {
+  // Allows defining multiple "onHeadersReceived" listeners
+  // by enhancing the session.
+  // Some plugins (e.g. adblocker) also define a "onHeadersReceived" listener
   enhanceWebRequest(betterSession);
 
+  // Custom listener to tweak the content security policy
   betterSession.webRequest.onHeadersReceived((details, callback) => {
     details.responseHeaders ??= {};
 
     // prettier-ignore
     if (URL.parse(details.url)?.protocol === 'https:') {
+      // Remove the content security policy
       delete details.responseHeaders['content-security-policy-report-only'];
       delete details.responseHeaders['Content-Security-Policy-Report-Only'];
       delete details.responseHeaders['content-security-policy'];
@@ -915,6 +958,7 @@ function removeContentSecurityPolicy(
     callback({ cancel: false, responseHeaders: details.responseHeaders });
   });
 
+  // When multiple listeners are defined, apply them all
   betterSession.webRequest.setResolver(
     'onHeadersReceived',
     async (listeners) => {

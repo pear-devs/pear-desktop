@@ -2,6 +2,11 @@ import { blockers } from '@/plugins/do-not-track/types';
 import { DefaultPresetList, type Preset } from '@/plugins/downloader/types';
 
 import { defaultConfig as defaults } from './defaults';
+import {
+  LEGACY_SECTION_REPEAT_PLUGIN_ID,
+  LEGACY_SLOWED_REVERB_PLUGIN_ID,
+  migratePlayerActionsPlugins,
+} from './player-actions-migration';
 
 import type { TrackerBlockerConfig } from '@/plugins/do-not-track';
 import type { SyncedLyricsPluginConfig } from '@/plugins/synced-lyrics/types';
@@ -19,16 +24,29 @@ export type IStore = InstanceType<
   typeof import('conf').default<Record<string, unknown>>
 >;
 
-// Migrations read legacy keys that are no longer in the defaults shape, so
-// they use conf's string-key overload rather than its typed keyof overload.
-type MigrationStore = {
-  get: (key: string) => unknown;
-  set: (key: string, value: unknown) => void;
-  delete: (key: string) => void;
-};
-
 const migrations = {
-  '>=3.12.0'(store: MigrationStore) {
+  '>=3.12.1'(store: IStore) {
+    const plugins = store.get('plugins');
+    if (
+      !plugins ||
+      typeof plugins !== 'object' ||
+      Array.isArray(plugins) ||
+      (!Object.hasOwn(plugins, LEGACY_SLOWED_REVERB_PLUGIN_ID) &&
+        !Object.hasOwn(plugins, LEGACY_SECTION_REPEAT_PLUGIN_ID))
+    ) {
+      return;
+    }
+
+    store.set('plugins', migratePlayerActionsPlugins(plugins));
+    // A removed lyrics provider can no longer be the preferred one.
+    const key = 'plugins.synced-lyrics.preferredProvider';
+    const preferred = store.get(key) as string | undefined;
+    const removedProviders = ['MusixMatch'];
+    if (preferred && removedProviders.includes(preferred)) {
+      store.delete(key);
+    }
+  },
+  '>=3.12.0'(store: IStore) {
     const blockerConfig = store.get(
       'plugins.adblocker',
     ) as TrackerBlockerConfig;
@@ -40,7 +58,7 @@ const migrations = {
       store.delete('plugins.adblocker');
     }
   },
-  '>=3.10.0'(store: MigrationStore) {
+  '>=3.10.0'(store: IStore) {
     const lyricGeniusConfig = store.get('plugins.lyrics-genius') as
       | {
           enabled?: boolean;
@@ -66,7 +84,7 @@ const migrations = {
       store.delete('plugins.lyrics-genius');
     }
   },
-  '>=3.3.0'(store: MigrationStore) {
+  '>=3.3.0'(store: IStore) {
     const lastfmConfig = store.get('plugins.lastfm') as {
       enabled?: boolean;
       token?: string;
@@ -116,7 +134,7 @@ const migrations = {
       store.delete('plugins.lastfm');
     }
   },
-  '>=3.0.0'(store: MigrationStore) {
+  '>=3.0.0'(store: IStore) {
     const discordConfig = store.get('plugins.discord') as Record<
       string,
       unknown
@@ -138,7 +156,7 @@ const migrations = {
       }
     }
   },
-  '>=2.1.3'(store: MigrationStore) {
+  '>=2.1.3'(store: IStore) {
     const listenAlong = store.get('plugins.discord.listenAlong');
     if (listenAlong !== undefined) {
       store.set(
@@ -148,7 +166,7 @@ const migrations = {
       store.delete('plugins.discord.listenAlong');
     }
   },
-  '>=2.1.0'(store: MigrationStore) {
+  '>=2.1.0'(store: IStore) {
     const originalPreset = store.get('plugins.downloader.preset') as
       | string
       | undefined;
@@ -173,7 +191,7 @@ const migrations = {
       store.delete('plugins.downloader.ffmpegArgs');
     }
   },
-  '>=1.20.0'(store: MigrationStore) {
+  '>=1.20.0'(store: IStore) {
     store.delete('plugins.visualizer'); // default value is now in the plugin
 
     if (store.get('plugins.notifications.toastStyle') === undefined) {
@@ -188,14 +206,14 @@ const migrations = {
       store.set('options.likeButtons', 'force');
     }
   },
-  '>=1.17.0'(store: MigrationStore) {
+  '>=1.17.0'(store: IStore) {
     store.delete('plugins.picture-in-picture'); // default value is now in the plugin
 
     if (store.get('plugins.video-toggle.mode') === undefined) {
       store.set('plugins.video-toggle.mode', 'custom');
     }
   },
-  '>=1.14.0'(store: MigrationStore) {
+  '>=1.14.0'(store: IStore) {
     if (
       typeof store.get('plugins.precise-volume.globalShortcuts') !== 'object'
     ) {
@@ -207,12 +225,12 @@ const migrations = {
       store.set('plugins.video-toggle.enabled', true);
     }
   },
-  '>=1.13.0'(store: MigrationStore) {
+  '>=1.13.0'(store: IStore) {
     if (store.get('plugins.discord.listenAlong') === undefined) {
       store.set('plugins.discord.listenAlong', true);
     }
   },
-  '>=1.12.0'(store: MigrationStore) {
+  '>=1.12.0'(store: IStore) {
     const options = store.get('plugins.shortcuts') as
       | Record<
           string,
@@ -250,18 +268,19 @@ const migrations = {
       }
     }
   },
-  '>=1.11.0'(store: MigrationStore) {
+  '>=1.11.0'(store: IStore) {
     if (store.get('options.resumeOnStart') === undefined) {
       store.set('options.resumeOnStart', true);
     }
   },
-  '>=1.7.0'(store: MigrationStore) {
+  '>=1.7.0'(store: IStore) {
     const enabledPlugins = store.get('plugins') as string[];
     if (!Array.isArray(enabledPlugins)) {
       console.warn('Plugins are not in array format, cannot migrate');
       return;
     }
 
+    // Include custom options
     // oxlint-disable-next-line typescript/no-explicit-any
     const plugins: Record<string, any> = {
       adblocker: {
@@ -291,6 +310,7 @@ const migrations = {
 export const store = new Store({
   defaults: {
     ...defaults,
+    // README: 'plugin' uses deepmerge to populate the default values, so it is not necessary to include it here
   },
   clearInvalidConfig: false,
   migrations,

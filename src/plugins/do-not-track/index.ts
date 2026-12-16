@@ -1,3 +1,4 @@
+/* oxlint-disable typescript/no-unnecessary-type-assertion -- casts required by createPlugin config typing on this base: tsc rejects removal (literal widening to string/boolean/null) */
 import { contextBridge, webFrame, type BrowserWindow } from 'electron';
 
 import { t } from '@/i18n';

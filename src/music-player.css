@@ -50,8 +50,8 @@ ytmusic-cast-button {
 }
 
 /* Make the logo un-draggable */
-ytmusic-nav-bar > div.left-content > a,
-ytmusic-nav-bar > div.left-content > a > picture > img {
+ytmusic-nav-bar > .left-content a,
+ytmusic-nav-bar > .left-content img {
   -webkit-user-drag: none;
 }
 
@@ -72,15 +72,6 @@ tp-yt-paper-item.ytmusic-guide-entry-renderer::before {
   margin-right: var(--ytmusic-player-page-vertical-padding);
   max-height: calc(100% - (var(--ytmusic-player-page-vertical-padding) * 2));
   max-width: calc(100% - var(--ytmusic-player-page-vertical-padding) * 2);
-}
-
-/* macos traffic lights fix */
-:where([data-os*='Macintosh']) ytmusic-app-layout#layout ytmusic-nav-bar {
-  padding-top: var(--ytmusic-nav-bar-offset, 0);
-}
-:where([data-os*='Macintosh']) ytmusic-app-layout#layout {
-  --ytmusic-nav-bar-offset: 24px;
-  --ytmusic-nav-bar-height: calc(90px + var(--ytmusic-nav-bar-offset, 0));
 }
 
 tp-yt-iron-dropdown,

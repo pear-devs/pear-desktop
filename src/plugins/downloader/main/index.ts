@@ -3,7 +3,9 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { Mutex } from 'async-mutex';
-import { BG, type BgConfig } from 'bgutils-js';
+import { BotGuardClient, getChallenge } from 'bgutils-js/botguard';
+import { buildURL, getHeaders } from 'bgutils-js/utils';
+import { WebPoMinter } from 'bgutils-js/webpo';
 import { app, type BrowserWindow, dialog, ipcMain } from 'electron';
 import is from 'electron-is';
 import filenamify from 'filenamify';
@@ -43,14 +45,22 @@ import { DefaultPresetList, type Preset, VideoFormatList } from '../types';
 import type { DownloaderPluginConfig } from '../index';
 import type { BackendContext } from '@/types/contexts';
 import type { GetPlayerResponse } from '@/types/get-player-response';
+import type {
+  FetchFunction,
+  IBotguardClientSideBgChallenge,
+  IntegrityTokenData,
+  WebPoSignalOutput,
+} from 'bgutils-js/shared-types';
 
 type CustomSongInfo = SongInfo & { trackId?: string };
 
-const ffmpeg = lazyVar.lazy(async () => {
-  const { FFmpeg } = await import('@ffmpeg.wasm/main');
-  // FFmpeg.create defaults to the already-pinned @ffmpeg.wasm/core-mt package.
-  return FFmpeg.create({ log: false, logger() {} });
-});
+const ffmpeg = lazyVar.lazy(async () =>
+  (await import('@ffmpeg.wasm/main')).createFFmpeg({
+    log: false,
+    logger() {}, // Console.log,
+    progress() {}, // Console.log,
+  }),
+);
 const ffmpegMutex = new Mutex();
 
 Platform.shim.eval = (
@@ -77,17 +87,65 @@ let yt: Innertube;
 let win: BrowserWindow;
 let playingUrl: string;
 
+const generatePoToken = async (
+  fetchFunction: FetchFunction,
+  requestKey: string,
+  identifier: string,
+  { program, globalName }: IBotguardClientSideBgChallenge,
+) => {
+  const botguard = await BotGuardClient.create({
+    program,
+    globalName,
+    globalObject: globalThis,
+  });
+
+  const webPoSignalOutput: WebPoSignalOutput = [];
+  const botguardResponse = await botguard.snapshot({ webPoSignalOutput });
+
+  const integrityTokenResponse = await fetchFunction(buildURL('GenerateIT'), {
+    method: 'POST',
+    headers: getHeaders(),
+    body: JSON.stringify([requestKey, botguardResponse]),
+  });
+  const [
+    integrityToken,
+    estimatedTtlSecs,
+    mintRefreshThreshold,
+    websafeFallbackToken,
+  ] = (await integrityTokenResponse.json()) as [
+    IntegrityTokenData['integrityToken'],
+    IntegrityTokenData['estimatedTtlSecs'],
+    IntegrityTokenData['mintRefreshThreshold'],
+    IntegrityTokenData['websafeFallbackToken'],
+  ];
+
+  const webPoMinter = await WebPoMinter.create(
+    {
+      integrityToken,
+      estimatedTtlSecs,
+      mintRefreshThreshold,
+      websafeFallbackToken,
+    },
+    webPoSignalOutput,
+  );
+
+  return webPoMinter.mintAsWebsafeString(identifier);
+};
+
 const isPremium = async () => {
+  // If signed out, it is understood as non-premium
   const isSignedIn = (await win.webContents.executeJavaScript(
     '!!yt.config_.LOGGED_IN',
   )) as boolean;
 
   if (!isSignedIn) return false;
 
+  // If signed in, check if the upgrade button is present
   const upgradeBtnIconPathData = (await win.webContents.executeJavaScript(
     'document.querySelector(\'iron-iconset-svg[name="yt-sys-icons"] #\u0079\u006f\u0075\u0074\u0075\u0062\u0065_music_monochrome\')?.firstChild?.getAttribute("d")?.substring(0, 15)',
   )) as string | null;
 
+  // Fallback to non-premium if the icon is not found
   if (!upgradeBtnIconPathData) return false;
 
   const upgradeButton = `ytmusic-guide-entry-renderer:has(> tp-yt-paper-item > yt-icon path[d^="${upgradeBtnIconPathData}"])`;
@@ -160,10 +218,12 @@ export const onMainLoad = async ({
 
     try {
       const [width, height] = win.getSize();
+      // emulate jsdom using linkedom
       const window = new (await import('happy-dom')).Window({
         width,
         height,
         console,
+        settings: { enableIframePageLoading: true },
       });
       const document = window.document;
 
@@ -172,31 +232,27 @@ export const onMainLoad = async ({
         document,
       });
 
-      const bgConfig: BgConfig = {
-        fetch: getNetFetchAsFetch(),
-        globalObj: globalThis,
-        identifier: visitorData,
-        requestKey,
-      };
+      const fetchFunction = getNetFetchAsFetch();
 
-      const bgChallenge = await BG.Challenge.create(bgConfig);
+      const bgChallenge = await getChallenge({ requestKey, fetchFunction });
       const interpreterJavascript =
-        bgChallenge?.interpreterJavascript
-          .privateDoNotAccessOrElseSafeScriptWrappedValue;
+        bgChallenge.interpreterJavascript
+          ?.privateDoNotAccessOrElseSafeScriptWrappedValue;
 
       if (interpreterJavascript) {
+        // This is a workaround to run the interpreterJavascript code
+        // Maybe there is a better way to do this (e.g. https://github.com/Siubaak/sval ?)
         // oxlint-disable-next-line typescript/no-implied-eval,typescript/no-unsafe-call
         new Function(interpreterJavascript)();
 
-        const poTokenResult = await BG.PoToken.generate({
-          program: bgChallenge.program,
-          globalName: bgChallenge.globalName,
-          bgConfig,
-        }).finally(() => {
+        yt.session.po_token = await generatePoToken(
+          fetchFunction,
+          requestKey,
+          visitorData,
+          bgChallenge,
+        ).finally(() => {
           cleanUp(globalThis);
         });
-
-        yt.session.po_token = poTokenResult.poToken;
       } else {
         cleanUp(globalThis);
       }
@@ -372,6 +428,7 @@ async function downloadSongUnsafe(
   let playabilityStatus = info.playability_status;
   let bypassedResult: YT.VideoInfo;
   if (playabilityStatus?.status === 'LOGIN_REQUIRED') {
+    // Try to bypass the age restriction
     bypassedResult = await getAndroidTvInfo(id);
     playabilityStatus = bypassedResult.playability_status;
 
@@ -497,6 +554,8 @@ async function downloadChunks(
       }),
       ratio,
     );
+    // 15% for download, 85% for conversion
+    // This is a very rough estimate, trying to make the progress bar look nice
     increasePlaylistProgress(ratio * 0.15);
   }
   return chunks;
@@ -518,9 +577,13 @@ async function iterableStreamToProcessedUint8Array(
   return await ffmpegMutex.runExclusive(async () => {
     try {
       const ffmpegInstance = await ffmpeg.get();
+      if (!ffmpegInstance.isLoaded()) {
+        await ffmpegInstance.load();
+      }
 
       sendFeedback(t('plugins.downloader.backend.feedback.preparing-file'));
-      ffmpegInstance.fs.writeFile(
+      ffmpegInstance.FS(
+        'writeFile',
         safeVideoName,
         Buffer.concat(
           await downloadChunks(
@@ -534,6 +597,17 @@ async function iterableStreamToProcessedUint8Array(
 
       sendFeedback(t('plugins.downloader.backend.feedback.converting'));
 
+      ffmpegInstance.setProgress(({ ratio }) => {
+        sendFeedback(
+          t('plugins.downloader.backend.feedback.conversion-progress', {
+            percent: Math.floor(ratio * 100),
+          }),
+          ratio,
+        );
+        const scaledRatio = ratio * 0.85;
+        increasePlaylistProgress(0.15 + scaledRatio);
+      });
+
       const safeVideoNameWithExtension = `${safeVideoName}.${extension}`;
       try {
         await ffmpegInstance.run(
@@ -543,18 +617,16 @@ async function iterableStreamToProcessedUint8Array(
           ...getFFmpegMetadataArgs(metadata),
           safeVideoNameWithExtension,
         );
-        // FFmpeg 0.13 has no progress callback; conversion is the last stage.
-        increasePlaylistProgress(1);
       } finally {
-        ffmpegInstance.fs.unlink(safeVideoName);
+        ffmpegInstance.FS('unlink', safeVideoName);
       }
 
       sendFeedback(t('plugins.downloader.backend.feedback.saving'));
 
       try {
-        return ffmpegInstance.fs.readFile(safeVideoNameWithExtension);
+        return ffmpegInstance.FS('readFile', safeVideoNameWithExtension);
       } finally {
-        ffmpegInstance.fs.unlink(safeVideoNameWithExtension);
+        ffmpegInstance.FS('unlink', safeVideoNameWithExtension);
       }
     } catch (error: unknown) {
       sendError(error as Error, safeVideoName);
@@ -577,6 +649,7 @@ async function writeID3(
     sendFeedback(t('plugins.downloader.backend.feedback.writing-id3'));
     const tags: NodeID3.Tags = {};
 
+    // Create the metadata tags
     tags.title = metadata.title;
     tags.artist = metadata.artist;
 
@@ -756,7 +829,8 @@ export async function downloadPlaylist(givenUrl?: string | URL) {
 
   const increaseProgress = (itemPercentage: number) => {
     const currentProgress = (counter - 1) / (items.length ?? 1);
-    const newProgress = currentProgress + progressStep * itemPercentage;
+    const increment = progressStep * itemPercentage;
+    const newProgress = currentProgress + increment;
     win.setProgressBar(newProgress);
   };
 
@@ -812,6 +886,7 @@ function getFFmpegMetadataArgs(metadata: CustomSongInfo) {
   ];
 }
 
+// Playlist radio modifier needs to be cut from playlist ID
 const INVALID_PLAYLIST_MODIFIER = 'RDAMPL';
 
 const getPlaylistID = (aURL?: URL): string | null | undefined => {
@@ -844,7 +919,10 @@ const getMetadata = (info: YTMusic.TrackInfo): CustomSongInfo => ({
   mediaType: MediaType.Audio,
 });
 
+// This is used to bypass age restrictions
 const getAndroidTvInfo = async (id: string): Promise<YT.VideoInfo> => {
+  // GetInfo 404s with the bypass, so we use getBasicInfo instead
+  // that's fine as we only need the streaming data
   return await yt.getBasicInfo(id, {
     client: 'TV_EMBEDDED',
   });

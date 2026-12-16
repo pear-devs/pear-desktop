@@ -8,12 +8,11 @@ import {
   type MenuItem,
   shell,
 } from 'electron';
-import is from 'electron-is';
 import { satisfies } from 'semver';
-import { languageResources } from 'virtual:i18n';
+import { languageMeta } from 'virtual:i18n';
 import { allPlugins } from 'virtual:plugins';
 
-import { APPLICATION_NAME, setLanguage, t } from '@/i18n';
+import { APPLICATION_NAME, applyLanguage, t } from '@/i18n';
 
 import * as config from './config';
 import { getAllMenuTemplate, loadAllMenuPlugins } from './loader/menu';
@@ -25,6 +24,7 @@ import packageJson from '../package.json';
 
 export type MenuTemplate = Electron.MenuItemConstructorOptions[];
 
+// True only if in-app-menu was loaded on launch
 const inAppMenuActive = await config.plugins.isEnabled('in-app-menu');
 
 const pluginEnabledMenu = async (
@@ -146,8 +146,7 @@ export const mainMenuTemplate = async (
       }),
   );
 
-  const langResources = await languageResources();
-  const availableLanguages = Object.keys(langResources);
+  const availableLanguages = Object.keys(languageMeta);
 
   return [
     {
@@ -387,43 +386,31 @@ export const mainMenuTemplate = async (
             win.setAlwaysOnTop(item.checked);
           },
         },
-        ...((is.windows() || is.linux()
-          ? [
-              {
-                label: t('main.menu.options.submenu.hide-menu.label'),
-                type: 'checkbox',
-                checked: config.get('options.hideMenu'),
-                click(item) {
-                  config.setMenuOption('options.hideMenu', item.checked);
-                  if (item.checked && !config.get('options.hideMenuWarned')) {
-                    dialog.showMessageBox(win, {
-                      type: 'info',
-                      title: t(
-                        'main.menu.options.submenu.hide-menu.dialog.title',
-                      ),
-                      message: t(
-                        'main.menu.options.submenu.hide-menu.dialog.message',
-                      ),
-                    });
-                  }
-                },
-              },
-            ]
-          : []) satisfies Electron.MenuItemConstructorOptions[]),
-        ...((is.windows() || is.macOS()
-          ? // Only works on Win/Mac
-            // https://www.electronjs.org/docs/api/app#appsetloginitemsettingssettings-macos-windows
-            [
-              {
-                label: t('main.menu.options.submenu.start-at-login'),
-                type: 'checkbox',
-                checked: config.get('options.startAtLogin'),
-                click(item) {
-                  config.setMenuOption('options.startAtLogin', item.checked);
-                },
-              },
-            ]
-          : []) satisfies Electron.MenuItemConstructorOptions[]),
+        {
+          label: t('main.menu.options.submenu.hide-menu.label'),
+          type: 'checkbox',
+          checked: config.get('options.hideMenu'),
+          click(item) {
+            config.setMenuOption('options.hideMenu', item.checked);
+            if (item.checked && !config.get('options.hideMenuWarned')) {
+              dialog.showMessageBox(win, {
+                type: 'info',
+                title: t('main.menu.options.submenu.hide-menu.dialog.title'),
+                message: t(
+                  'main.menu.options.submenu.hide-menu.dialog.message',
+                ),
+              });
+            }
+          },
+        },
+        {
+          label: t('main.menu.options.submenu.start-at-login'),
+          type: 'checkbox',
+          checked: config.get('options.startAtLogin'),
+          click(item) {
+            config.setMenuOption('options.startAtLogin', item.checked);
+          },
+        },
         {
           label: t('main.menu.options.submenu.tray.label'),
           submenu: [
@@ -492,13 +479,14 @@ export const mainMenuTemplate = async (
           ].concat(
             availableLanguages
               .map((lang): Electron.MenuItemConstructorOptions => ({
-                label: `${langResources[lang].translation.language?.name ?? 'Unknown'} (${langResources[lang].translation.language?.['local-name'] ?? 'Unknown'})`,
+                label: `${languageMeta[lang].name ?? 'Unknown'} (${languageMeta[lang].localName ?? 'Unknown'})`,
                 type: 'checkbox',
                 checked: (config.get('options.language') ?? 'en') === lang,
-                click() {
+                async click() {
                   config.setMenuOption('options.language', lang);
-                  refreshMenu(win);
-                  setLanguage(lang);
+                  // Menu labels are translated: rebuild only after the new
+                  // language (and its parent-locale fallbacks) is loaded.
+                  await applyLanguage(lang, () => refreshMenu(win));
                   dialog.showMessageBox(win, {
                     title: t('main.menu.options.submenu.language.dialog.title'),
                     message: t(
@@ -570,26 +558,12 @@ export const mainMenuTemplate = async (
               },
             },
             { type: 'separator' },
-            is.macOS()
-              ? {
-                  label: t(
-                    'main.menu.options.submenu.advanced-options.submenu.toggle-dev-tools',
-                  ),
-                  click() {
-                    const { webContents } = win;
-                    if (webContents.isDevToolsOpened()) {
-                      webContents.closeDevTools();
-                    } else {
-                      webContents.openDevTools();
-                    }
-                  },
-                }
-              : {
-                  label: t(
-                    'main.menu.options.submenu.advanced-options.submenu.toggle-dev-tools',
-                  ),
-                  role: 'toggleDevTools',
-                },
+            {
+              label: t(
+                'main.menu.options.submenu.advanced-options.submenu.toggle-dev-tools',
+              ),
+              role: 'toggleDevTools',
+            },
             {
               label: t(
                 'main.menu.options.submenu.advanced-options.submenu.edit-config-json',
@@ -690,31 +664,7 @@ export const mainMenuTemplate = async (
   ];
 };
 export const setApplicationMenu = async (win: Electron.BrowserWindow) => {
-  const menuTemplate: MenuTemplate = [...(await mainMenuTemplate(win))];
-  if (process.platform === 'darwin') {
-    const { name } = app;
-    menuTemplate.unshift({
-      label: name,
-      submenu: [
-        { role: 'about' },
-        { type: 'separator' },
-        { role: 'hide' },
-        { role: 'hideOthers' },
-        { role: 'unhide' },
-        { type: 'separator' },
-        { role: 'selectAll' },
-        { role: 'cut' },
-        { role: 'copy' },
-        { role: 'paste' },
-        { type: 'separator' },
-        { role: 'minimize' },
-        { role: 'close' },
-        { role: 'quit' },
-      ],
-    });
-  }
-
-  const menu = Menu.buildFromTemplate(menuTemplate);
+  const menu = Menu.buildFromTemplate(await mainMenuTemplate(win));
   Menu.setApplicationMenu(menu);
 };
 
@@ -745,6 +695,7 @@ async function setProxy(item: Electron.MenuItem, win: BrowserWindow) {
     config.setMenuOption('options.proxy', output);
     item.checked = output !== '';
   } else {
+    // User pressed cancel
     item.checked = !item.checked; // Reset checkbox
   }
 }

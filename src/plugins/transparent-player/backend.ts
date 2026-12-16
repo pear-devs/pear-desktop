@@ -17,6 +17,7 @@ const setWindowTransparency = (
   material: MaterialType,
   opacity: number,
 ) => {
+  // Background materials are only supported on macOS and Windows
   if (is.windows()) {
     if (WINDOWS_MATERIALS.includes(material)) {
       window.setBackgroundMaterial(
@@ -35,6 +36,7 @@ const setWindowTransparency = (
     }
   }
 
+  // Set the opacity
   window.setBackgroundColor(`rgba(0, 0, 0, ${opacity})`);
 };
 

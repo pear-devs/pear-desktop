@@ -4,6 +4,7 @@ import 'mdui/mdui.css';
 import 'mdui';
 
 import { loadI18n, setLanguage, t as i18t } from '@/i18n';
+import { publishAudioGraphReady } from '@/providers/audio-graph-ready';
 import {
   defaultTrustedTypePolicy,
   registerWindowDefaultTrustedTypePolicy,
@@ -48,16 +49,9 @@ async function listenForApiLoad() {
 }
 
 async function onApiLoaded() {
-  {
-    let osType = 'Unknown';
-    if (window.electronIs.osx()) {
-      osType = 'Macintosh';
-    } else if (window.electronIs.windows()) {
-      osType = 'Windows';
-    } else if (window.electronIs.linux()) {
-      osType = 'Linux';
-    }
-    document.documentElement.setAttribute('data-os', osType);
+  // Tag the root document with the OS for Windows-specific styling
+  if (window.electronIs.windows()) {
+    document.documentElement.setAttribute('data-os', 'Windows');
   }
 
   // Workaround for #2459
@@ -309,9 +303,24 @@ async function onApiLoaded() {
   );
 
   const video = document.querySelector('video')!;
-  const audioContext = new AudioContext();
-  const audioSource = audioContext.createMediaElementSource(video);
-  audioSource.connect(audioContext.destination);
+
+  let audioGraph: {
+    audioContext: AudioContext;
+    audioSource: MediaElementAudioSourceNode;
+  } | null = null;
+
+  // Built on first access only: when no audio plugin is enabled the graph (and
+  // its AudioContext) is never created, which is what used to cost startup time.
+  const getAudioGraph = () => {
+    if (!audioGraph) {
+      const audioContext = new AudioContext();
+      const audioSource = audioContext.createMediaElementSource(video);
+      audioSource.connect(audioContext.destination);
+      audioGraph = { audioContext, audioSource };
+    }
+
+    return audioGraph;
+  };
 
   for (const [id, plugin] of Object.entries(getAllLoadedRendererPlugins())) {
     if (typeof plugin.renderer !== 'function') {
@@ -330,17 +339,18 @@ async function onApiLoaded() {
   }
 
   const audioCanPlayEventDispatcher = () => {
-    document.dispatchEvent(
-      new CustomEvent('peard:audio-can-play', {
-        detail: {
-          audioContext,
-          audioSource,
-        },
-      }),
-    );
+    publishAudioGraphReady({
+      get audioContext() {
+        return getAudioGraph().audioContext;
+      },
+      get audioSource() {
+        return getAudioGraph().audioSource;
+      },
+    });
   };
 
   const loadstartListener = () => {
+    // Emit "audioCanPlay" for each video
     video.addEventListener('canplaythrough', audioCanPlayEventDispatcher, {
       once: true,
     });
@@ -354,6 +364,7 @@ async function onApiLoaded() {
 
   window.ipcRenderer.send('peard:player-api-loaded');
 
+  // Navigate to "Starting page"
   const startingPage: string = window.mainConfig.get('options.startingPage');
   if (startingPage && startingPages[startingPage]) {
     document
@@ -361,6 +372,7 @@ async function onApiLoaded() {
       ?.navigate(startingPages[startingPage]);
   }
 
+  // Remove upgrade button
   if (window.mainConfig.get('options.removeUpgradeButton')) {
     const itemsSelector = 'ytmusic-guide-section-renderer #items';
     let selector = 'ytmusic-guide-entry-renderer:last-child';
@@ -380,6 +392,7 @@ async function onApiLoaded() {
     document.head.appendChild(styles);
   }
 
+  // Hide / Force show like buttons
   const likeButtonsOptions: string = window.mainConfig.get(
     'options.likeButtons',
   );
@@ -400,6 +413,7 @@ async function onApiLoaded() {
     document.head.appendChild(style);
   }
 
+  // Swap like button order
   if (window.mainConfig.get('options.swapLikeButtonsOrder')) {
     const style = document.createElement('style');
     style.textContent = `
@@ -430,8 +444,9 @@ const definePearTransElements = () => {
 };
 
 const preload = async () => {
-  await loadI18n();
-  await setLanguage(window.mainConfig.get('options.language') ?? 'en');
+  const language = window.mainConfig.get('options.language') ?? 'en';
+  await loadI18n(language);
+  await setLanguage(language);
   window.i18n = {
     t: i18t.bind(i18next),
   };
@@ -472,10 +487,13 @@ const main = async () => {
     },
   );
 
+  // Wait for complete load of the api
   await listenForApiLoad();
 
+  // Blocks the "Are You Still There?" popup by setting the last active time to Date.now every 15min
   setInterval(() => (window._lact = Date.now()), 900_000);
 
+  // Setup back to front logger
   if (window.electronIs.dev()) {
     window.ipcRenderer.on('log', (_event, log: string) => {
       console.log(JSON.parse(log));
@@ -484,6 +502,7 @@ const main = async () => {
 };
 
 const initObserver = async () => {
+  // check document.documentElement is ready
   await new Promise<void>((resolve) => {
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', () => resolve(), {
@@ -501,6 +520,7 @@ const initObserver = async () => {
     if (playerApi) {
       observer.disconnect();
 
+      // Inject song-info provider
       setupSongInfo(playerApi);
       const dataLoadedListener = (name: string) => {
         if (!firstDataLoaded && name === 'dataloaded') {
