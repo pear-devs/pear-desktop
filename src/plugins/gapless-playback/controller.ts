@@ -1255,7 +1255,13 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     let continuationStarted = false,
       nextQueueCheck = 0;
     let continuationController: AbortController | undefined;
-    let first: { bytes: Uint8Array<ArrayBuffer>; itag: number } | undefined;
+    let first:
+      | {
+          bytes: Uint8Array<ArrayBuffer>;
+          itag: number;
+          sabrEnd?: number;
+        }
+      | undefined;
     let clip: AudioBuffer | undefined,
       source: AudioBufferSourceNode | undefined,
       gain: GainNode | undefined;
@@ -1339,7 +1345,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       }
     }
 
-    async function retain(header: MediaRange) {
+    async function retain(header: MediaRange, sabr = false) {
       if (
         !header.chunks.length ||
         !audio.has(header.itag) ||
@@ -1347,7 +1353,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         source ||
         ended != null ||
         !Number.isSafeInteger(header.byteStart) ||
-        header.byteStart + header.size > maxPrefixBytes
+        header.byteStart + header.size > maxPrefixBytes ||
+        (first &&
+          (first.itag !== header.itag || (first.sabrEnd != null) !== sabr)) ||
+        (sabr && header.byteStart !== (first?.sabrEnd ?? 0))
       )
         return;
       const bytes = new Uint8Array(header.size);
@@ -1364,16 +1373,16 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           bytes[3] !== 0xa3
         )
           return;
-        first ??= { bytes, itag: header.itag };
+        first ??= {
+          bytes,
+          itag: header.itag,
+          sabrEnd: sabr ? bytes.length : undefined,
+        };
         return;
       }
-      if (
-        !first ||
-        first.itag !== header.itag ||
-        header.byteStart < first.bytes.length
-      )
-        return;
+      if (!first || header.byteStart < first.bytes.length) return;
       if (parts.size >= 64) return;
+      if (sabr) first.sabrEnd = header.byteStart + bytes.length;
       parts.set(header.byteStart, bytes);
       await decodeContiguous();
     }
@@ -1467,6 +1476,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       if (
         !request ||
         !first ||
+        first.sabrEnd != null ||
         continuationStarted ||
         terminal ||
         source ||
@@ -1524,11 +1534,18 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     }
 
     function parser(
+      sabr: boolean,
       request?: MediaRequest,
       accepted?: (range: MediaRange) => void,
     ) {
       const consume = new UmpParser(next.videoId, (header) => {
         if (terminal || ended != null) return;
+        // SABR supplies the WebM header and media as separate UMP ranges.
+        // Only consume consecutive bytes from the player's own responses.
+        if (sabr) {
+          retain(header, true).catch(() => {});
+          return;
+        }
         const continuation =
           request && 'continuation' in request ? request : undefined;
         if (
@@ -1564,7 +1581,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           url.hostname.endsWith('.googlevideo.com') &&
           url.pathname === '/videoplayback'
         )
-          return 'cdn';
+          return url.searchParams.get('sabr') === '1' &&
+            !url.searchParams.has('range')
+            ? 'sabr'
+            : 'cdn';
         if (
           url.hostname === location.hostname &&
           url.pathname === '/youtubei/v1/player'
@@ -1592,7 +1612,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
 
     async function observeFetch(
       response: Response,
-      kind: 'cdn' | 'player',
+      kind: 'cdn' | 'sabr' | 'player',
       request?: MediaRequest,
     ) {
       if (kind === 'player') {
@@ -1606,7 +1626,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       let covered = owned?.from ?? 0,
         complete = false;
       const ranges = new Map<number, number>();
-      const consume = parser(request, (range) => {
+      const consume = parser(kind === 'sabr', request, (range) => {
         if (!owned) return;
         ranges.set(range.byteStart, range.size);
         while ((ranges.get(covered) ?? 0) > 0) {
@@ -1635,12 +1655,12 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       if (terminal) return rawFetch.call(window, input, init);
       const kind = route(input);
       let request: CapturedRequest | undefined;
-      if (
-        kind === 'cdn' &&
+      const observing =
+        (kind === 'cdn' || kind === 'sabr') &&
         !continuationStarted &&
         preload != null &&
-        label(p.getVideoData?.()?.video_id) === 'current'
-      ) {
+        label(p.getVideoData?.()?.video_id) === 'current';
+      if (observing && kind === 'cdn') {
         const req = input instanceof Request ? input : null;
         const body = init?.body;
         let bodyCopy: BodyInit | Promise<BodyInit | undefined> | undefined;
@@ -1689,7 +1709,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         };
       }
       const promise = rawFetch.call(window, input, init);
-      if (kind === 'player' || (kind === 'cdn' && request))
+      if (kind === 'player' || observing)
         promise.then(
           (response) => {
             observeFetch(response, kind, request).catch(() => {});

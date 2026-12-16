@@ -177,16 +177,30 @@ async function prepareController() {
       }),
     );
     source.connect(context.destination);
-    const rawFetch = async () =>
-      new Response(new Uint8Array([1, 2]), {
+    const network = {
+      response: new Response(new Uint8Array([1, 2]), {
         headers: { 'content-type': 'audio/webm' },
-      });
+      }),
+      requests: 0,
+    };
+    const rawFetch = async () => {
+      network.requests++;
+      return network.response.clone();
+    };
     window.fetch = rawFetch;
     const nativeOpen = XMLHttpRequest.prototype.open;
     await video.play();
     await context.resume();
     Object.assign(window, {
-      harness: { controller, model, context, video, rawFetch, nativeOpen },
+      harness: {
+        controller,
+        model,
+        context,
+        video,
+        rawFetch,
+        nativeOpen,
+        network,
+      },
     });
   }, modules.controller);
   await expect
@@ -250,6 +264,77 @@ for (const action of [
   });
 }
 
+test('SABR assembles only consecutive matching audio while a decode is pending', async () => {
+  await prepareController();
+  await expect.poll(() => page.evaluate('harness.network.requests')).toBe(1);
+  const result = await page.evaluate(async (url) => {
+    const { concat, frame, mediaHeader } = (await import(
+      url
+    )) as typeof import('./fixtures/gapless-ump');
+    const { context, network } = (
+      window as unknown as {
+        harness: {
+          context: AudioContext;
+          network: { response: Response; requests: number };
+        };
+      }
+    ).harness;
+    const decodes: number[] = [];
+    context.decodeAudioData = async (buffer) => {
+      decodes.push(buffer.byteLength);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return context.createBuffer(
+        1,
+        context.sampleRate * 10,
+        context.sampleRate,
+      );
+    };
+    const part = (start: number, size: number, track = 'next', itag = 251) => {
+      const bytes = new Uint8Array(size);
+      if (!start) bytes.set([26, 69, 223, 163]);
+      return concat(
+        mediaHeader(track, start, itag),
+        frame(21, [1, ...bytes]),
+        frame(22, [1]),
+      );
+    };
+    // Reproduce the observed byte offsets with synthetic content. Invalid
+    // ranges must not fill a gap or replace bytes from another track/format.
+    const body = concat(
+      part(0, 579),
+      part(579, 100, 'other'),
+      part(579, 200, 'next', 250),
+      part(580, 300),
+      part(578, 400),
+      part(579, 168055),
+      part(168634, 173108),
+      part(341742, 19000),
+    );
+    network.response = new Response(body, {
+      headers: { 'content-type': 'application/vnd.yt-ump' },
+    });
+    const request = new Request(
+      'https://r1.test.googlevideo.com/videoplayback?sabr=1',
+      { method: 'POST', body: 'fixture' },
+    );
+    let copied = false;
+    request.clone = () => {
+      copied = true;
+      throw Error('Unexpected SABR request copy');
+    };
+    const response = await fetch(request);
+    const intact = (await response.arrayBuffer()).byteLength === body.length;
+    Object.assign(window, { decodes });
+    return { intact, copied };
+  }, modules['gapless-ump']);
+  expect(result).toEqual({ intact: true, copied: false });
+  await expect
+    .poll(() => page.evaluate('window.decodes'))
+    .toEqual([168634, 341742]);
+  expect(await page.evaluate('harness.network.requests')).toBe(2);
+  await page.evaluate('harness.controller.stop()');
+});
+
 test('real Opus prefixes bridge consecutive natural media ends through the original audio context', async () => {
   await checkConsecutiveTransitions(26);
 });
@@ -258,11 +343,15 @@ test('real Opus prefixes bridge both sides of a 13-second interlude', async () =
   await checkConsecutiveTransitions(13);
 });
 
-async function checkConsecutiveTransitions(seconds: number) {
+test('SABR preloads bridge consecutive real Opus tracks without range requests', async () => {
+  await checkConsecutiveTransitions(13, true);
+});
+
+async function checkConsecutiveTransitions(seconds: number, sabr = false) {
   test.setTimeout(90000);
-  const options = { modules, seconds };
+  const options = { modules, seconds, sabr };
   await page.evaluate(async (options) => {
-    const { modules, seconds } = options;
+    const { modules, seconds, sabr } = options;
     type Audio = typeof import('./fixtures/gapless-audio');
     type Ump = typeof import('./fixtures/gapless-ump');
     const { opus, wav } = (await import(modules['gapless-audio'])) as Audio;
@@ -276,8 +365,28 @@ async function checkConsecutiveTransitions(seconds: number) {
     const encoded: Uint8Array<ArrayBuffer> = await opus(seconds);
     const boundary = Math.min(50000, encoded.length - 1);
     const requests: string[] = [];
-    const rawFetch = (input: RequestInfo | URL) => {
+    const rawFetch = async (input: RequestInfo | URL) => {
       const url = new URL(input instanceof Request ? input.url : input);
+      if (url.searchParams.get('sabr') === '1') {
+        requests.push('sabr');
+        // Deliver the complete response after a slow transfer.
+        await new Promise((resolve) => setTimeout(resolve, 3695));
+        const track = url.searchParams.get('track')!;
+        const part = (from: number, to: number) =>
+          concat(
+            mediaHeader(track, from),
+            frame(21, new Uint8Array([1, ...encoded.slice(from, to)])),
+            frame(22, [1]),
+          );
+        return new Response(
+          concat(
+            part(0, 579),
+            part(579, boundary),
+            part(boundary, encoded.length),
+          ),
+          { headers: { 'content-type': 'application/vnd.yt-ump' } },
+        );
+      }
       requests.push(url.searchParams.get('range')!);
       const from = Number(url.searchParams.get('range')!.split('-')[0]);
       const to = Number(url.searchParams.get('range')!.split('-')[1]);
@@ -287,11 +396,9 @@ async function checkConsecutiveTransitions(seconds: number) {
         frame(21, new Uint8Array([1, ...bytes])),
         frame(22, [1]),
       );
-      return Promise.resolve(
-        new Response(result, {
-          headers: { 'content-type': 'application/vnd.yt-ump' },
-        }),
-      );
+      return new Response(result, {
+        headers: { 'content-type': 'application/vnd.yt-ump' },
+      });
     };
     window.fetch = rawFetch;
     // oxlint-disable-next-line typescript/unbound-method -- Compare identity after cleanup.
@@ -319,8 +426,11 @@ async function checkConsecutiveTransitions(seconds: number) {
           remaining: controls.getDuration() - controls.getCurrentTime(),
           successes: controller.status().successes,
         });
+        const query = sabr
+          ? 'sabr=1'
+          : `range=0-${boundary - 1}&itag=251&clen=${encoded.length}&rn=1`;
         return fetch(
-          `https://r1.test.googlevideo.com/videoplayback?range=0-${boundary - 1}&itag=251&clen=${encoded.length}&rn=1&track=${vars.video_id}`,
+          `https://r1.test.googlevideo.com/videoplayback?${query}&track=${vars.video_id}`,
         );
       },
     });
@@ -347,7 +457,9 @@ async function checkConsecutiveTransitions(seconds: number) {
       }),
     );
     source.connect(context.destination);
-    video.src = URL.createObjectURL(new Blob([wav(4)], { type: 'audio/wav' }));
+    video.src = URL.createObjectURL(
+      new Blob([wav(sabr ? 8 : 4)], { type: 'audio/wav' }),
+    );
     await video.play();
     await context.resume();
     while (controller.status().event !== 'ready') {
@@ -407,7 +519,8 @@ async function checkConsecutiveTransitions(seconds: number) {
     fetchRestored: window.fetch === harness.rawFetch, xhrRestored: XMLHttpRequest.prototype.open === harness.nativeOpen})`);
   expect(result.status.fallbacks).toBe(0);
   expect(Math.abs(result.status.differenceMs)).toBeLessThan(1.5);
-  expect(result.requests).toHaveLength(4);
+  if (sabr) expect(result.requests).toEqual(['sabr', 'sabr']);
+  else expect(result.requests).toHaveLength(4);
   expect(result.playing).toBe(true);
   expect(result.muted).toBe(false);
   expect(result.context).toBe('running');

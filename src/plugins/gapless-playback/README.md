@@ -126,8 +126,12 @@ transparent per-source routing remains until the requested restart.
   matches use ordinary transition timing. No extra media is requested.
 - The active player's `preloadVideoByPlayerVars` and its matching UMP WebM/Opus
   response (itags 249/250/251) must be available. These are undocumented APIs.
-- A bounded continuation uses the same authorized request context and at most
-  360,000 prefix bytes plus a bounded framing allowance. Owned continuation
+- For SABR preloads without a URL byte range, the plugin reads consecutive
+  UMP ranges for the expected track and format directly from the player's
+  responses. It does not replay SABR requests or copy their request bodies.
+- Range-based preloads use the same authorized request context for a bounded
+  continuation. Both paths retain at most 360,000 prefix bytes, with a
+  separate allowance for framing. Owned continuation
   bodies are read directly and cancelled on completion/budget exhaustion; the
   player's initial response is only observed through a clone. The UMP parser
   handles fragmented frames incrementally, skips unknown payloads without
