@@ -943,9 +943,12 @@
           "label": "Soort",
           "submenu": {
             "acrylic": "Acrylic",
+            "content": "inhoud",
+            "fullscreen-ui": "Volledig scherm UI",
             "mica": "Mica",
             "none": "Geen",
-            "tabbed": "Tabbed"
+            "tabbed": "Tabbed",
+            "window": "Venster"
           }
         }
       },
