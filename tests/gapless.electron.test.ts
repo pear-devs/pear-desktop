@@ -347,6 +347,8 @@ test('SABR assembles only consecutive matching audio while a decode is pending',
 
 for (const scenario of [
   'batch',
+  'large second segment',
+  'oversized second segment',
   'cluster retry',
   'successive clusters',
   'tie with complete first',
@@ -410,8 +412,11 @@ for (const scenario of [
             [120000, 220000, 225000].includes(length)
           )
             throw Error('Incomplete cluster');
-          const seconds =
-            scenario === 'successive clusters'
+          const seconds = scenario.endsWith('second segment')
+            ? length === 190000
+              ? 9.993
+              : 19.993
+            : scenario === 'successive clusters'
               ? length / 10000
               : scenario === 'batch'
                 ? length / 8000
@@ -420,7 +425,7 @@ for (const scenario of [
                   : 10;
           const decoded = context.createBuffer(
             1,
-            context.sampleRate * seconds,
+            Math.round(context.sampleRate * seconds),
             context.sampleRate,
           );
           if (length === 12000) full = decoded;
@@ -465,6 +470,17 @@ for (const scenario of [
               part(579, 40000),
               part(40000, 120000),
               part(120000, 240000),
+            ),
+          );
+        } else if (scenario.endsWith('second segment')) {
+          await send(
+            concat(
+              head,
+              part(579, 190000),
+              part(
+                190000,
+                scenario === 'large second segment' ? 512000 : 512001,
+              ),
             ),
           );
         } else if (scenario === 'cluster retry') {
@@ -536,6 +552,18 @@ for (const scenario of [
         .poll(async () => (await read()).decodes)
         .toEqual([40000, 120000, 240000]);
       expect((await read()).status.seconds).toBe(15);
+    } else if (scenario.endsWith('second segment')) {
+      const extended = scenario === 'large second segment';
+      await expect
+        .poll(async () => (await read()).status.seconds)
+        .toBeCloseTo(extended ? 19.993 : 9.993, 4);
+      const result = await read();
+      expect(result.decodes).toEqual(extended ? [190000, 512000] : [190000]);
+      expect(result.requests).toBe(2);
+      expect(result.status).toMatchObject({
+        transport: 'sabr',
+        bytes: extended ? 512000 : 190000,
+      });
     } else if (scenario === 'cluster retry') {
       await expect
         .poll(async () => (await read()).decodes)
@@ -777,6 +805,7 @@ async function checkConsecutiveTransitions(seconds: number, sabr = false) {
 for (const [variation, seconds] of [
   ['late alignment', 10.233],
   ['short prefix', 8.853],
+  ['extended periodic prefix', 12.633],
   ['delayed opening', 12.633],
   ['sparse opening', 12.633],
   ['quiet opening', 12.633],
@@ -816,6 +845,48 @@ for (const [variation, seconds] of [
     }
   });
 }
+
+test('periodic exhaustion keeps native playback at the heard boundary without an origin seek', async () => {
+  const fixture = 'http://127.0.0.1/gapless-audio-fixture';
+  await page.route(fixture, (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      body: '<title>Periodic recovery</title>',
+    }),
+  );
+  await page.goto(fixture);
+  const result = await page.evaluate(async (modules) => {
+    type Startup = typeof import('./fixtures/gapless-startup');
+    const { checkDelayedNativeStartup } = (await import(
+      modules['gapless-startup']
+    )) as Startup;
+    return (
+      await checkDelayedNativeStartup(
+        modules,
+        false,
+        undefined,
+        'periodic exhaustion',
+      )
+    ).continuity!;
+  }, modules);
+  await test.info().attach('recovery-pcm', {
+    body: JSON.stringify(result),
+    contentType: 'application/json',
+  });
+  expect(result.status).toMatchObject({
+    event: 'fallback',
+    reason: 'native position fallback',
+    recoveryCheck: 'settled',
+    restoreSeconds: null,
+  });
+  expect(result.seeks).toHaveLength(2);
+  expect(result.seeks[1]).toBeCloseTo(9.193, 2);
+  expect(result.lastSeconds).toBeGreaterThan(13);
+  expect(result.silentFrames).toBeGreaterThan(0);
+  expect(Math.abs(result.extraFrames - result.silentFrames)).toBeLessThan(
+    0.15 * 48000,
+  );
+});
 
 for (const explicitPause of [false, true]) {
   test(`delayed native source startup preserves the audible prefix and honors player pause (${explicitPause})`, async () => {

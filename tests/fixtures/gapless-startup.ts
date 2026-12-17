@@ -7,6 +7,8 @@ export async function checkDelayedNativeStartup(
   variation?:
     | 'late alignment'
     | 'short prefix'
+    | 'periodic exhaustion'
+    | 'extended periodic prefix'
     | 'delayed opening'
     | 'sparse opening'
     | 'quiet opening'
@@ -119,7 +121,11 @@ export async function checkDelayedNativeStartup(
     variation === 'sparse opening' ||
     variation === 'quiet opening';
   const shortPrefix = variation === 'short prefix';
-  const measureBoundary = lateAlignment || delayedOpening || shortPrefix;
+  const periodic =
+    variation === 'periodic exhaustion' ||
+    variation === 'extended periodic prefix';
+  const measureBoundary =
+    lateAlignment || delayedOpening || shortPrefix || periodic;
   const nativeDuration =
     seekBeforePlaying || seekDuringLoad
       ? 173
@@ -160,13 +166,17 @@ export async function checkDelayedNativeStartup(
     1,
     Math.round(
       context.sampleRate *
-        (shortPrefix
-          ? 8.853
-          : delayedOpening
-            ? 12.633
-            : lateAlignment
-              ? 10.233
-              : 12),
+        (periodic
+          ? variation === 'periodic exhaustion'
+            ? 9.993
+            : 12.633
+          : shortPrefix
+            ? 8.853
+            : delayedOpening
+              ? 12.633
+              : lateAlignment
+                ? 10.233
+                : 12),
     ),
     context.sampleRate,
   );
@@ -205,7 +215,10 @@ export async function checkDelayedNativeStartup(
     // the last second of the prefix. Both sources contain the same signal.
     const time = index / context.sampleRate;
     let noise = (seed / 0xffffffff - 0.5) * 12000 * level;
-    if (lateAlignment && time >= 4 && time < 9.14)
+    if (
+      (lateAlignment && time >= 4 && time < 9.14) ||
+      (periodic && time >= 4 && time < 9.993)
+    )
       noise = 5000 * Math.sin(2 * Math.PI * 250 * time);
     if (shortPrefix && (time < 0.92 || (time >= 5.2 && time < 8.23)))
       noise = 5000 * Math.sin(2 * Math.PI * 250 * time);
@@ -264,7 +277,7 @@ export async function checkDelayedNativeStartup(
   const wait = (ms: number) =>
     new Promise((resolve) => setTimeout(resolve, ms));
   const until = async (check: () => boolean, label: string) => {
-    const deadline = Date.now() + (delayedOpening ? 16000 : 12000);
+    const deadline = Date.now() + (delayedOpening || periodic ? 16000 : 12000);
     while (!check() && Date.now() < deadline) await wait(15);
     if (!check())
       throw Error(label + ': ' + JSON.stringify(controller.status()));
@@ -923,7 +936,7 @@ export async function checkDelayedNativeStartup(
   try {
     const boundaryOutput = measureBoundary ? await recordOutput() : undefined;
     const seeks: number[] = [];
-    if (shortPrefix)
+    if (shortPrefix || periodic)
       video.addEventListener('seeking', () => seeks.push(video.currentTime));
     const loadingOutput =
       !explicitPause && pauseMs == null && variation == null
@@ -949,7 +962,7 @@ export async function checkDelayedNativeStartup(
     await until(() => loadingStarted != null, 'No native source replacement');
     const nativeStartAt =
       loadingStarted!.wallTime +
-      (shortPrefix ? 2320 : delayedOpening ? 6250 : 1200);
+      (shortPrefix || periodic ? 2320 : delayedOpening ? 6250 : 1200);
     // Discard the preceding track's samples from the analyser window.
     const freshBridgeAudioAt = context.currentTime + analyserWindow;
     let bridgeEnergy = 0;
@@ -1007,8 +1020,8 @@ export async function checkDelayedNativeStartup(
       const start = loadingStarted!.audioTime;
       // Include both the earliest possible handoff after the sparse intro
       // and the end of the decoded prefix.
-      const from = shortPrefix ? 3.6 : delayedOpening ? 7.75 : 9.25;
-      const to = shortPrefix ? 10.3 : delayedOpening ? 14.45 : 11.5;
+      const from = shortPrefix || periodic ? 3.6 : delayedOpening ? 7.75 : 9.25;
+      const to = shortPrefix ? 10.3 : delayedOpening || periodic ? 14.45 : 11.5;
       await until(() => context.currentTime >= start + to, 'No boundary PCM');
       const pcm = await boundaryOutput.read(start + from);
       const first = matchWaveform(
@@ -1020,7 +1033,7 @@ export async function checkDelayedNativeStartup(
       const last = matchWaveform(
         samples,
         pcm.slice(-512),
-        delayedOpening || shortPrefix ? video.currentTime : 11,
+        delayedOpening || shortPrefix || periodic ? video.currentTime : 11,
         context.sampleRate,
       );
       if (!first || !last)

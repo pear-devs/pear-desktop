@@ -5,7 +5,12 @@ import {
   type NativeGraph,
 } from './audio-graph';
 import { consumeMediaBody } from './stream';
-import { MAX_PREFIX_BYTES, UmpParser, type MediaRange } from './ump';
+import {
+  MAX_PREFIX_BYTES,
+  MAX_SABR_BYTES,
+  UmpParser,
+  type MediaRange,
+} from './ump';
 import { downsample, inspectWaveform } from './waveform';
 
 import type { MusicPlayer } from '@/types/music-player';
@@ -112,7 +117,13 @@ interface ScheduledHandoff {
 interface PrefixRecovery {
   heard: number;
   playableDeadline?: number;
-  probe?: { deadline: number; verifiedAt?: number };
+  probe?: {
+    deadline: number;
+    verifiedAt?: number;
+    target: number;
+    playerTarget: number;
+    alignedSource: boolean;
+  };
   paused?: boolean;
   resumedAt?: number;
 }
@@ -1272,6 +1283,18 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       gain: GainNode | undefined;
     let totalBytes: number | undefined;
     let completeClip = false;
+    let clipInfo: { transport: string; bytes: number } | undefined;
+    let decodeFailures = 0;
+    let comparedBlocks = 0,
+      ambiguousBlocks = 0,
+      silentBlocks = 0,
+      mismatches = 0;
+    let recoveryCheck:
+      | 'waveform'
+      | 'settled'
+      | 'mismatch'
+      | 'inconclusive'
+      | undefined;
     let bridgeAt = 0;
     let nativeResource: NativeResource | undefined;
     let nativeEmpty = false;
@@ -1346,7 +1369,12 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       }
     }
 
-    function acceptClip(result: AudioBuffer, complete: boolean) {
+    function acceptClip(
+      result: AudioBuffer,
+      complete: boolean,
+      sabr: boolean,
+      bytes: number,
+    ) {
       if (
         !terminal &&
         ended == null &&
@@ -1357,11 +1385,13 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       ) {
         clip = result;
         completeClip = complete;
-        add('ready', { seconds: result.duration });
+        clipInfo = { transport: sabr ? 'sabr' : 'range', bytes };
+        add('ready', { seconds: result.duration, ...clipInfo });
       }
     }
 
     function createPrefix(sabr: boolean) {
+      const limit = sabr ? MAX_SABR_BYTES : maxPrefixBytes;
       let first: { bytes: Uint8Array<ArrayBuffer>; itag: number } | undefined;
       let sabrEnd = 0,
         decodedBytes = 0,
@@ -1377,7 +1407,11 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           source ||
           ended != null ||
           !Number.isSafeInteger(header.byteStart) ||
-          header.byteStart + header.size > maxPrefixBytes ||
+          header.byteStart + header.size > limit ||
+          // Only the second consecutive media segment following the WebM
+          // header can cross the normal limit. Never request missing SABR data.
+          (header.byteStart + header.size > maxPrefixBytes &&
+            parts.size !== 1) ||
           (first && first.itag !== header.itag) ||
           (sabr && header.byteStart !== sabrEnd)
         )
@@ -1421,11 +1455,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           // even when an intermediate prefix is usable.
           if (sabr && length > decodedBytes) break;
         }
-        if (
-          chunks.length < 2 ||
-          length <= decodedBytes ||
-          length > maxPrefixBytes
-        )
+        if (chunks.length < 2 || length <= decodedBytes || length > limit)
           return;
         decodedBytes = length;
         decoding = true;
@@ -1437,8 +1467,9 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         }
         try {
           const result = await ctx.decodeAudioData(joined.buffer);
-          acceptClip(result, !sabr && length === totalBytes);
+          acceptClip(result, !sabr && length === totalBytes, sabr, length);
         } catch {
+          decodeFailures++;
           // A byte range can end inside a Cluster. Retry at the last Cluster boundary.
           if (!terminal && ended == null) {
             const complete = new Uint8Array(length);
@@ -1468,8 +1499,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
                 const result = await ctx.decodeAudioData(
                   complete.slice(0, cut).buffer,
                 );
-                acceptClip(result, false);
-              } catch {}
+                acceptClip(result, false, sabr, cut);
+              } catch {
+                decodeFailures++;
+              }
             }
           }
         } finally {
@@ -1480,6 +1513,9 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
 
       return {
         retain,
+        get contiguousBytes() {
+          return sabrEnd;
+        },
         clear() {
           first = undefined;
           parts.clear();
@@ -1559,25 +1595,29 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       request?: MediaRequest,
       accepted?: (range: MediaRange) => void,
     ) {
-      const consume = new UmpParser(next.videoId, (header) => {
-        if (terminal || ended != null) return;
-        // SABR supplies the WebM header and media as separate UMP ranges.
-        // Only consume consecutive bytes from the player's own responses.
-        if (sabr) {
-          sabrPrefix.retain(header);
-          return;
-        }
-        if (request && 'continuation' in request) {
-          if (
-            header.byteStart >= request.from &&
-            header.byteStart + header.size <= request.to + 1 &&
-            rangePrefix.retain(header)
-          )
-            accepted?.(header);
-        } else if (header.byteStart === 0) {
-          requestContinuation(request, header).catch(() => {});
-        }
-      });
+      const consume = new UmpParser(
+        next.videoId,
+        (header) => {
+          if (terminal || ended != null) return;
+          // SABR supplies the WebM header and media as separate UMP ranges.
+          // Only consume consecutive bytes from the player's own responses.
+          if (sabr) {
+            sabrPrefix.retain(header);
+            return;
+          }
+          if (request && 'continuation' in request) {
+            if (
+              header.byteStart >= request.from &&
+              header.byteStart + header.size <= request.to + 1 &&
+              rangePrefix.retain(header)
+            )
+              accepted?.(header);
+          } else if (header.byteStart === 0) {
+            requestContinuation(request, header).catch(() => {});
+          }
+        },
+        sabr,
+      );
       return (chunk: Uint8Array) => consume.feed(chunk);
     }
 
@@ -1650,8 +1690,11 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       });
       const framingAllowance = 64 * 1024;
       const budget =
-        (owned ? owned.to - owned.from + 1 : MAX_PREFIX_BYTES) +
-        framingAllowance;
+        (owned
+          ? owned.to - owned.from + 1
+          : kind === 'sabr'
+            ? MAX_SABR_BYTES
+            : MAX_PREFIX_BYTES) + framingAllowance;
       await consumeMediaBody(
         response,
         !!owned,
@@ -1942,6 +1985,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           const previousEvidence = sourceEvidence;
           const result = measureNativeAudio(nativeProbe, playbackTime, 0);
           if (result === 'mismatch') {
+            recoveryCheck = 'mismatch';
             stop('native position unverified');
             return;
           }
@@ -2006,6 +2050,9 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         sampleRate,
       );
       const b = nativeAudio?.match;
+      comparedBlocks++;
+      if (!nativeAudio || !prefixAudio) ambiguousBlocks++;
+      if (nativeAudio?.silent || prefixAudio?.silent) silentBlocks++;
       // A discontinuity in the analyser can spoil both copies of a block.
       // If even the cached path cannot locate it, identical live signals
       // are inconclusive about position, not a change of native source.
@@ -2212,6 +2259,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         result?.mismatch ||
         (matching && Math.abs(matchedTime - expected) > 0.45)
       ) {
+        mismatches++;
         sourceEvidence = undefined;
         openingAnchor = undefined;
         return 'mismatch';
@@ -2365,6 +2413,9 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         Date.now() + Math.round((bridgeAt - ctx.currentTime) * 1000);
       add('bridge-start', {
         seconds: clip.duration,
+        ...clipInfo,
+        sabrBytes: sabrPrefix.contiguousBytes,
+        decodeFailures,
         verifiedEnd: bridgeAt === exactEnd,
       });
     }
@@ -2419,7 +2470,12 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       pairedRun = 0;
       sourceEvidence = undefined;
       openingAnchor = undefined;
-      if (recovery?.probe) recovery.probe.verifiedAt = undefined;
+      if (recovery?.probe) {
+        recovery.probe.verifiedAt = undefined;
+        // The recovery seek itself may temporarily lower readiness.
+        if (!pendingSeek || event?.type === 'emptied')
+          recovery.probe.alignedSource = false;
+      }
       alignedWindows.length = 0;
       lastAlignedBlock = undefined;
       if (monitor && drain) drainOnResume = true;
@@ -2451,6 +2507,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       corrections = 0;
       if (recovery) {
         recovery.probe = undefined;
+        recoveryCheck = undefined;
         recovery.playableDeadline = undefined;
       }
       invalidateAlignment();
@@ -2503,6 +2560,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       if (paused) {
         output.setRecoveryRate(false);
         recovery.probe = undefined;
+        recoveryCheck = undefined;
         recovery.playableDeadline = undefined;
         source?.stop();
         disconnectAnalysis();
@@ -2542,12 +2600,34 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           ctx.currentTime - recovery.probe.verifiedAt <=
             Math.max(0.18, 3 * analysisInterval)
         ) {
+          recoveryCheck = 'waveform';
           stop('native position fallback');
         } else if (
           time() >= recovery.probe.deadline ||
           (nativeReady() && position > recovery.heard + analysisInterval)
         ) {
-          stop('native position unverified');
+          const probe = recovery.probe;
+          // A repeated ending can be impossible to locate. If an already
+          // identified source completed both seeks and both clocks reached
+          // the heard boundary together, keep that position on fallback.
+          // A contradictory waveform exits earlier and still rolls back.
+          if (
+            probe.alignedSource &&
+            seekDone &&
+            !pendingSeek &&
+            nativeReady() &&
+            !shouldStopForPause() &&
+            time() < probe.deadline &&
+            position >= recovery.heard &&
+            position - recovery.heard <= Math.max(0.12, 2 * analysisInterval) &&
+            atSeekTarget(
+              video.currentTime - probe.target,
+              position - probe.playerTarget,
+            )
+          ) {
+            recoveryCheck = 'settled';
+            stop('native position fallback');
+          } else stop('native position unverified');
         }
         return;
       }
@@ -2577,13 +2657,30 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       const ranges = video.seekable;
       for (let i = 0; i < ranges.length; i++) {
         if (target < ranges.start(i) || target > ranges.end(i)) continue;
+        const alignedSource =
+          !!nativeSeek &&
+          seekAt != null &&
+          seekDone &&
+          recovery.resumedAt == null &&
+          nativeReady() &&
+          !shouldStopForPause() &&
+          heard === clip?.duration;
         seekDone = false;
         sourceEvidence = undefined;
+        recoveryCheck = 'inconclusive';
         recovery.probe = {
+          target,
+          playerTarget: heard - lead,
+          alignedSource,
           deadline: time() + recoveryTimeoutMs + Math.ceil(lead * 1000),
         };
         if (!seekNative(target)) return;
-        add('fallback-seek', { heardSeconds: heard });
+        add('fallback-seek', {
+          heardSeconds: heard,
+          nativeSeconds: nativeTime,
+          targetSeconds: target,
+          ...alignmentDiagnostics(),
+        });
         return;
       }
       // Do not mute a playable source for the transition timeout when the
@@ -2614,11 +2711,12 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           if (target < ranges.start(i) || target > ranges.end(i)) continue;
           if (mediaTimeWatch?.isWatching()) mediaTimeWatch.write(target);
           else video.currentTime = target;
-          break;
+          return target;
         }
       } catch {
         // The resource may no longer accept the previous position.
       }
+      return undefined;
     }
 
     function heardNativeTarget(position: NativePosition) {
@@ -2765,26 +2863,50 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       output?.update();
     };
 
+    function alignmentDiagnostics() {
+      return {
+        ...clipInfo,
+        sabrBytes: sabrPrefix.contiguousBytes,
+        decodeFailures,
+        nativeConfirmed,
+        seekPending: Boolean(pendingSeek),
+        comparedBlocks,
+        ambiguousBlocks,
+        silentBlocks,
+        mismatches,
+        corrections,
+        matches: alignedWindows.length,
+        tightRun: lastAlignedBlock?.tightRun ?? 0,
+        pairedRun,
+        pairedMatches,
+      };
+    }
+
     function stop(reason: string, event?: Event) {
       if (terminal) return;
       terminal = true;
       observeNativeOutput();
-      const unavailable =
-        reason === 'native position unavailable' && recovery
+      const diagnostics =
+        recovery && reason.startsWith('native position')
           ? {
               heardSeconds: recovery.heard,
               nativeSeconds: p.getCurrentTime(),
-              nativeConfirmed,
-              seekPending: Boolean(pendingSeek),
+              mediaSeconds: video.currentTime,
+              recoveryCheck,
+              ...alignmentDiagnostics(),
             }
           : undefined;
-      restoreNativePosition(reason);
+      const restored = restoreNativePosition(reason);
       nativeSeek = undefined;
       pendingSeek = undefined;
       mediaTimeWatch?.restore();
       if (!handoffCompleted) {
         state.fallbacks++;
-        add('fallback', { reason, ...unavailable });
+        add('fallback', {
+          reason,
+          ...diagnostics,
+          restoreSeconds: restored ?? null,
+        });
       }
 
       try {

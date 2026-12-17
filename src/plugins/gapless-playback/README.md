@@ -106,6 +106,15 @@ stopped supplies no allowance for native playback progress. The controller
 returns to ordinary playback if the playable source cannot be verified or the
 position cannot be recovered within the bounded wait. The fallback may contain a
 pause after the prefix ends, including its verification preroll.
+
+If a naturally exhausted prefix ends in ambiguous audio, an identified source
+that completed its alignment and recovery seeks can keep playing at the heard
+boundary. Both playback clocks must agree on progress, with no intervening
+pause, stall after the seek, resource change or contradictory recovery audio.
+This counts as a fallback. The controller never counts it as a waveform handoff.
+The fallback log records the position before restoration, any restore target,
+comparison and mismatch counts, and the recovery check. A settled seek and a
+waveform-verified recovery have distinct labels.
 Disabling restores unity native gain and zero delay; the
 transparent per-source routing remains until the requested restart.
 
@@ -131,8 +140,11 @@ transparent per-source routing remains until the requested restart.
   responses. It checks each cumulative segment boundary even when several
   arrive together. It does not replay SABR requests or copy their bodies.
 - Range-based preloads use the same authorized request context for a bounded
-  continuation. Each transport keeps its own prefix of at most 360,000 bytes
-  plus a separate framing allowance. The longest usable decoded clip wins.
+  continuation. The separate Range and SABR prefixes each have a 360,000-byte
+  budget plus a framing allowance. A second consecutive SABR media segment
+  after the WebM header can extend that prefix to 512,000 bytes in total.
+  The first decoded clip remains available if the second segment is absent,
+  too large or fails to decode. The longest usable decoded clip wins.
   A shorter Cluster retry cannot replace it. Owned continuation
   bodies are read directly and cancelled on completion/budget exhaustion; the
   player's initial response is only observed through a clone. The UMP parser

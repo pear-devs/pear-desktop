@@ -5,6 +5,7 @@ export async function regressionHarness(
   order = ['A', 'B', 'C'],
   audioSampleRate = 48000,
   contentLength = 8192,
+  prefixSeconds = 12,
 ) {
   const { createGaplessPlayback } = await import(modules.controller);
   const { concat, frame, mediaHeader } = await import(modules['gapless-ump']);
@@ -191,7 +192,7 @@ export async function regressionHarness(
     nodes.push(result);
     return result;
   };
-  const samples = new Float32Array(12 * audioSampleRate);
+  const samples = new Float32Array(Math.round(prefixSeconds * audioSampleRate));
   let seed = 23;
   for (let i = 0; i < samples.length; i++) {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -233,7 +234,7 @@ export async function regressionHarness(
       });
     },
     decodeAudioData: async () => ({
-      duration: 12,
+      duration: prefixSeconds,
       numberOfChannels: 2,
       length: samples.length,
       sampleRate: audioSampleRate,

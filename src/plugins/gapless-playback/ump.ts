@@ -1,6 +1,8 @@
 // Only the active player's supported WebM/Opus preload is observed. Unknown
 // response formats are left to YouTube Music's normal playback path.
 export const MAX_PREFIX_BYTES = 360_000;
+// Two high-bitrate ten-second SABR segments may exceed the Range budget.
+export const MAX_SABR_BYTES = 512_000;
 
 export interface MediaRange {
   itag: number;
@@ -87,7 +89,13 @@ export class UmpParser {
   private videoId: string;
   private onRange: (range: MediaRange) => void;
 
-  constructor(videoId: string, onRange: (range: MediaRange) => void) {
+  private endLimit: number;
+  constructor(
+    videoId: string,
+    onRange: (range: MediaRange) => void,
+    sabr = false,
+  ) {
+    this.endLimit = sabr ? MAX_SABR_BYTES : MAX_PREFIX_BYTES;
     this.videoId = videoId;
     this.onRange = onRange;
   }
@@ -138,7 +146,7 @@ export class UmpParser {
     if (!header || size <= 0) return;
     if (
       header.size + size > MAX_PREFIX_BYTES ||
-      header.byteStart + header.size + size > MAX_PREFIX_BYTES ||
+      header.byteStart + header.size + size > this.endLimit ||
       header.chunks.length >= 256
     ) {
       // A dropped middle payload must invalidate the whole contiguous range.
