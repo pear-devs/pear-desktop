@@ -1386,6 +1386,8 @@ test('brief inconclusive windows do not erase advancing source evidence', async 
 for (const variation of [
   'periodic',
   'missing blocks',
+  'silent probe',
+  'stall without waiting',
   'waiting after seek',
   'mismatch',
   'user seek',
@@ -1424,6 +1426,8 @@ for (const variation of [
       if (variation === 'user seek') harness.video.currentTime = 32;
       else if (
         variation === 'missing blocks' ||
+        variation === 'silent probe' ||
+        variation === 'stall without waiting' ||
         variation === 'clock drift' ||
         variation === 'waiting after seek'
       ) {
@@ -1432,11 +1436,35 @@ for (const variation of [
         harness.finishSeek();
         if (variation === 'waiting after seek')
           harness.video.dispatchEvent(new Event('waiting'));
-        model.clock += 0.863;
-        model.mediaTime += variation === 'clock drift' ? 0.4 : 0.863;
+        if (variation === 'stall without waiting') {
+          model.ready = 2;
+          return;
+        }
+        if (variation === 'silent probe') {
+          model.clock += 0.45;
+          model.mediaTime += 0.45;
+          model.playerTime = model.mediaTime;
+          harness.feedMatches(null, 1);
+        }
+        const remaining = variation === 'silent probe' ? 0.413 : 0.863;
+        model.clock += remaining;
+        model.mediaTime += variation === 'clock drift' ? 0.4 : remaining;
         model.playerTime = 10.056;
       } else harness.finishRecovery(variation === 'mismatch');
     }, variation);
+    if (variation === 'stall without waiting') {
+      const reads = await page.evaluate(() => harness.model.readinessReads);
+      await expect
+        .poll(() => page.evaluate(() => harness.model.readinessReads))
+        .toBeGreaterThan(reads);
+      await page.evaluate(() => {
+        const { model } = harness;
+        model.ready = 4;
+        model.clock += 0.863;
+        model.mediaTime += 0.863;
+        model.playerTime = model.mediaTime;
+      });
+    }
     await expect
       .poll(() => page.evaluate(() => harness.controller.status().active))
       .toBe(false);
@@ -1451,6 +1479,7 @@ for (const variation of [
     } else if (
       variation === 'mismatch' ||
       variation === 'clock drift' ||
+      variation === 'stall without waiting' ||
       variation === 'waiting after seek'
     ) {
       expect(state.mediaTime).toBeCloseTo(2.957399, 5);
@@ -1478,8 +1507,88 @@ for (const variation of [
           ambiguousBlocks: variation === 'periodic' ? expect.any(Number) : 0,
         }),
       );
-      if (variation === 'periodic')
+      if (variation === 'periodic') {
         expect(state.status.ambiguousBlocks).toBeGreaterThan(10);
+        expect(state.status.probeAmbiguousBlocks).toBeGreaterThan(0);
+      } else {
+        const expected = variation === 'silent probe' ? 1 : 0;
+        expect(state.status).toMatchObject({
+          probeBlocks: expected,
+          probeSilentBlocks: expected,
+          probeAmbiguousBlocks: 0,
+        });
+      }
+    }
+  });
+}
+
+for (const action of [
+  'pause before mismatch',
+  'pause at boundary',
+  'reload before recovery',
+  'reload during recovery',
+  'first boundary block',
+  'early end callback',
+] as const) {
+  test(`recovery callback ordering: ${action}`, async () => {
+    await setup(undefined, 48000, undefined, 9.993);
+    const state = await page.evaluate((action) => {
+      const { model, nodes, video } = harness;
+      harness.end();
+      harness.next();
+      model.clock = 3.388833;
+      model.mediaTime = model.playerTime = 2.445399;
+      harness.feedIdentity();
+      harness.finishSeek();
+      model.mediaTime += 9.993 - model.clock;
+      model.playerTime = model.mediaTime;
+      model.clock = 9.993 - (action === 'early end callback' ? 1 / 48000 : 0);
+      // The same URL may already have metadata again before emptied arrives.
+      if (action === 'reload before recovery')
+        video.dispatchEvent(new Event('emptied'));
+      nodes.find((n) => n.kind === 'buffer')!.finish();
+      if (action === 'reload before recovery') return harness.snapshot();
+      harness.finishSeek();
+      if (action === 'reload during recovery')
+        video.dispatchEvent(new Event('emptied'));
+      const elapsed =
+        action === 'pause before mismatch'
+          ? 0.45
+          : action === 'first boundary block'
+            ? 0.805
+            : 0.863;
+      model.mediaTime += elapsed;
+      model.playerTime = model.mediaTime;
+      model.clock += elapsed;
+      if (action.startsWith('pause')) model.playerState = 2;
+      // Deliver analysis before the next 28 ms control tick.
+      harness.feedMatches(-4, 1);
+      return harness.snapshot();
+    }, action);
+    if (action.startsWith('pause')) {
+      expect(state.status.event).toBe('pause-recovery');
+      expect(state.gate).toBe(0);
+      expect(state.seeks).toHaveLength(2);
+      await page.evaluate(() => {
+        harness.model.playerState = 1;
+      });
+      await expect
+        .poll(() => page.evaluate(() => harness.model.seeks.length))
+        .toBe(3);
+      await page.evaluate(() => harness.finishRecovery());
+      const resumed = await page.evaluate(() => harness.snapshot());
+      expect(resumed.gate).toBe(1);
+      expect(resumed.mediaTime).toBeCloseTo(9.993, 1);
+    } else if (action.startsWith('reload')) {
+      expect(state.seeks).toHaveLength(
+        action === 'reload before recovery' ? 1 : 2,
+      );
+      expect(state.status.active).toBe(true);
+      expect(state.gate).toBe(0);
+    } else {
+      expect(state.status.recoveryCheck).toBe('settled');
+      expect(state.gate).toBe(1);
+      expect(state.seeks).toHaveLength(2);
     }
   });
 }

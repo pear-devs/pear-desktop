@@ -416,7 +416,7 @@ export async function regressionHarness(
         const probe = block(at);
         const native =
           nativeOffset === null
-            ? new Float32Array(probe.length)
+            ? new Float32Array(2048)
             : block(at + nativeOffset);
         emitBlock(probe, native, playbackTime + elapsed);
       }

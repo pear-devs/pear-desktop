@@ -113,7 +113,9 @@ boundary. Both playback clocks must agree on progress, with no intervening
 pause, stall after the seek, resource change or contradictory recovery audio.
 This counts as a fallback. The controller never counts it as a waveform handoff.
 The fallback log records the position before restoration, any restore target,
-comparison and mismatch counts, and the recovery check. A settled seek and a
+comparison and mismatch counts, and the recovery check. Separate counts for
+analyzed, silent and ambiguous recovery blocks distinguish a lack of samples
+from a repeated or silent ending. A settled seek and a
 waveform-verified recovery have distinct labels.
 Disabling restores unity native gain and zero delay; the
 transparent per-source routing remains until the requested restart.
