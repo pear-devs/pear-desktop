@@ -28,7 +28,22 @@ both live signals agree at zero lag. At least six advancing matches covering
 240 ms must establish the position again before the switch. These can span
 one ambiguous block if both signals still agree, both positions advance by
 two blocks across the gap, and the last two matches are consecutive.
-Repetition alone cannot open the native gate. If the prefix becomes ambiguous
+Repetition alone cannot open the native gate.
+
+For a repetitive ending, the controller can also prepare a handoff while
+the cached audio is still playing. After the alignment seek it must locate
+both signals using distinctive audio after any delay correction. It compares
+the current media clock lead with the median of the first 15 observations.
+Sustained drift, an incompatible level or phase, a seek or a stall prevents
+the switch. During
+the final 1.6 seconds it checks the two live paths at zero lag and monitors
+the playback clocks without issuing a recovery seek. Normal handoff retains
+priority until 220 ms remain. With 100–220 ms left, at least 800 ms of
+continuous agreement over at least 12 blocks can schedule the same 75 ms
+switch. The status includes `proactiveBlocks`, `verifiedMs` and `delayMs`.
+Insufficient evidence leaves ordinary prefix recovery available.
+
+If the prefix becomes ambiguous
 during the pending switch, disagreement between the live signals cancels it.
 After an alignment seek, the controller can recheck source identity alongside
 those matches. Identity must be confirmed before either gate can switch.

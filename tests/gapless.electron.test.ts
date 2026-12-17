@@ -839,6 +839,9 @@ for (const [variation, seconds] of [
       status: { event: 'native-handoff', fallbacks: 0 },
     });
     expect(Math.abs(result!.extraFrames)).toBeLessThan(72);
+    expect(result!.status.proactiveBlocks).toBeUndefined();
+    if (variation === 'extended periodic prefix')
+      expect(result!.lowCorrelationBlocks).toBe(0);
     if (variation === 'short prefix') {
       expect(result!.seeks).toHaveLength(1);
       expect(Math.abs(result!.seeks[0] - 4.212)).toBeLessThan(0.2);
@@ -846,47 +849,62 @@ for (const [variation, seconds] of [
   });
 }
 
-test('periodic exhaustion keeps native playback at the heard boundary without an origin seek', async () => {
-  const fixture = 'http://127.0.0.1/gapless-audio-fixture';
-  await page.route(fixture, (route) =>
-    route.fulfill({
-      contentType: 'text/html',
-      body: '<title>Periodic recovery</title>',
-    }),
-  );
-  await page.goto(fixture);
-  const result = await page.evaluate(async (modules) => {
-    type Startup = typeof import('./fixtures/gapless-startup');
-    const { checkDelayedNativeStartup } = (await import(
-      modules['gapless-startup']
-    )) as Startup;
-    return (
-      await checkDelayedNativeStartup(
-        modules,
-        false,
-        undefined,
-        'periodic exhaustion',
-      )
-    ).continuity!;
-  }, modules);
-  await test.info().attach('recovery-pcm', {
-    body: JSON.stringify(result),
-    contentType: 'application/json',
+for (const variation of [
+  'periodic exhaustion',
+  'interrupted periodic verification',
+] as const)
+  test(`proactive recovery PCM: ${variation}`, async () => {
+    const fixture = 'http://127.0.0.1/gapless-audio-fixture';
+    await page.route(fixture, (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        body: '<title>Periodic recovery</title>',
+      }),
+    );
+    await page.goto(fixture);
+    const result = await page.evaluate(
+      async ({ modules, variation }) => {
+        type Startup = typeof import('./fixtures/gapless-startup');
+        const { checkDelayedNativeStartup } = (await import(
+          modules['gapless-startup']
+        )) as Startup;
+        return (
+          await checkDelayedNativeStartup(modules, false, undefined, variation)
+        ).continuity!;
+      },
+      { modules, variation },
+    );
+    await test.info().attach('recovery-pcm', {
+      body: JSON.stringify(result),
+      contentType: 'application/json',
+    });
+    if (variation === 'interrupted periodic verification') {
+      expect(result.status).toMatchObject({
+        event: 'fallback',
+        reason: 'native position fallback',
+        recoveryCheck: 'settled',
+        restoreSeconds: null,
+      });
+      expect(result.seeks).toHaveLength(2);
+      expect(result.seeks[1]).toBeCloseTo(9.193, 2);
+      expect(result.lastSeconds).toBeGreaterThan(13);
+      expect(result.silentFrames).toBeGreaterThan(0);
+      expect(Math.abs(result.extraFrames - result.silentFrames)).toBeLessThan(
+        0.15 * 48000,
+      );
+      return;
+    }
+    expect(result.status).toMatchObject({
+      event: 'native-handoff',
+      fallbacks: 0,
+      proactiveBlocks: expect.any(Number),
+    });
+    expect(result.seeks).toHaveLength(1);
+    expect(result.lastSeconds).toBeGreaterThan(14);
+    expect(result.silentFrames).toBe(0);
+    expect(Math.abs(result.extraFrames)).toBeLessThan(72);
+    expect(result.lowCorrelationBlocks).toBe(0);
   });
-  expect(result.status).toMatchObject({
-    event: 'fallback',
-    reason: 'native position fallback',
-    recoveryCheck: 'settled',
-    restoreSeconds: null,
-  });
-  expect(result.seeks).toHaveLength(2);
-  expect(result.seeks[1]).toBeCloseTo(9.193, 2);
-  expect(result.lastSeconds).toBeGreaterThan(13);
-  expect(result.silentFrames).toBeGreaterThan(0);
-  expect(Math.abs(result.extraFrames - result.silentFrames)).toBeLessThan(
-    0.15 * 48000,
-  );
-});
 
 for (const explicitPause of [false, true]) {
   test(`delayed native source startup preserves the audible prefix and honors player pause (${explicitPause})`, async () => {

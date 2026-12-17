@@ -8,6 +8,7 @@ export async function checkDelayedNativeStartup(
     | 'late alignment'
     | 'short prefix'
     | 'periodic exhaustion'
+    | 'interrupted periodic verification'
     | 'extended periodic prefix'
     | 'delayed opening'
     | 'sparse opening'
@@ -123,6 +124,7 @@ export async function checkDelayedNativeStartup(
   const shortPrefix = variation === 'short prefix';
   const periodic =
     variation === 'periodic exhaustion' ||
+    variation === 'interrupted periodic verification' ||
     variation === 'extended periodic prefix';
   const measureBoundary =
     lateAlignment || delayedOpening || shortPrefix || periodic;
@@ -167,9 +169,9 @@ export async function checkDelayedNativeStartup(
     Math.round(
       context.sampleRate *
         (periodic
-          ? variation === 'periodic exhaustion'
-            ? 9.993
-            : 12.633
+          ? variation === 'extended periodic prefix'
+            ? 12.633
+            : 9.993
           : shortPrefix
             ? 8.853
             : delayedOpening
@@ -1022,6 +1024,13 @@ export async function checkDelayedNativeStartup(
       // and the end of the decoded prefix.
       const from = shortPrefix || periodic ? 3.6 : delayedOpening ? 7.75 : 9.25;
       const to = shortPrefix ? 10.3 : delayedOpening || periodic ? 14.45 : 11.5;
+      if (variation === 'interrupted periodic verification') {
+        await until(
+          () => context.currentTime >= start + 9.4,
+          'No recovery window',
+        );
+        video.dispatchEvent(new Event('waiting'));
+      }
       await until(() => context.currentTime >= start + to, 'No boundary PCM');
       const pcm = await boundaryOutput.read(start + from);
       const first = matchWaveform(
@@ -1041,7 +1050,27 @@ export async function checkDelayedNativeStartup(
       let silentFrames = 0;
       for (let i = 0; i + 128 <= pcm.length; i += 128)
         if (pcm.subarray(i, i + 128).every((v) => v === 0)) silentFrames += 128;
+      // Compare every rendered block with the reference, including the
+      // handoff itself. Endpoint offsets alone can hide a short repeated run.
+      let lowCorrelationBlocks = 0;
+      if (periodic) {
+        for (let i = 0; i + 128 <= pcm.length; i += 128) {
+          let xx = 0,
+            yy = 0,
+            xy = 0;
+          for (let j = 0; j < 128; j++) {
+            const x = pcm[i + j],
+              y = samples[first.at + i + j];
+            xx += x * x;
+            yy += y * y;
+            xy += x * y;
+          }
+          if (!(xx > 0 && yy > 0 && xy >= 0.99 * Math.sqrt(xx * yy)))
+            lowCorrelationBlocks++;
+        }
+      }
       continuity = {
+        lowCorrelationBlocks,
         seeks,
         lastSeconds: last.at / context.sampleRate,
         silentFrames,

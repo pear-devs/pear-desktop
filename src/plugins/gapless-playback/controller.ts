@@ -172,6 +172,17 @@ function coincidentAudio(a: Float32Array, b: Float32Array) {
   return aa > 0.00002 && bb > 0.00002 && ab >= 0.999 * Math.sqrt(aa * bb);
 }
 
+// Correlation by itself also accepts a nearly muted copy of the signal.
+function comparableLevel(a: Float32Array, b: Float32Array) {
+  let power = 0,
+    residual = 0;
+  for (let i = 0; i < a.length; i++) {
+    power += a[i] * a[i];
+    residual += (a[i] - b[i]) ** 2;
+  }
+  return power > 0 && residual <= power * 0.002;
+}
+
 function canPrepare(duration: number, position: number, windowSeconds: number) {
   // A short track may spend its first five seconds or more in the previous
   // handoff. Give it a late chance to preload, without changing long tracks.
@@ -1333,6 +1344,19 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       bridgeGate: GainNode | undefined;
     let handoff: ScheduledHandoff | undefined;
     let recovery: PrefixRecovery | undefined;
+    // Keep the native path running under the prefix. A unique post-seek
+    // waveform match calibrates the delay before a repetitive ending.
+    let calibration:
+      | {
+          delay: number;
+          leads: number[];
+          anchorLeads: number[];
+          clockOutlier: boolean;
+          baseline?: number;
+        }
+      | undefined;
+    let proactiveBlocks = 0,
+      proactiveSince = 0;
     let analysisReady = false;
     let lastAnalysisBlock = -Infinity;
     let drainOnResume = false;
@@ -1909,6 +1933,8 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         pauseTransition();
         return false;
       }
+      calibration = undefined;
+      proactiveBlocks = 0;
       const mediaTarget = Math.max(0, target);
       const playerTarget =
         p.getCurrentTime() + (mediaTarget - video.currentTime);
@@ -1947,7 +1973,10 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       if (!observeNativePosition()) return;
       // The player may report PAUSED before the element or the next poll.
       // A queued analysis callback must not finish recovery and open the gate.
-      if (recovery && shouldStopForPause()) {
+      if (
+        (recovery || handoff?.diagnostic.proactiveBlocks) &&
+        shouldStopForPause()
+      ) {
         pauseTransition();
         return;
       }
@@ -2084,7 +2113,66 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         // queue stale audio like a seek, stall or source replacement.
         invalidateAlignment(undefined, !rechecking);
       }
+      const delay = output.delay.delayTime.value;
+      const located =
+        !!a && !!b && a.at === b.at && Math.min(a.quality, b.quality) >= 0.95;
+      // A delay correction is only a prediction. Require a fresh unique
+      // match at the corrected position before trusting repeated audio.
+      if (
+        !calibration &&
+        !handoff &&
+        located &&
+        sameSignal &&
+        nativeSeek &&
+        Math.abs(p.getCurrentTime() - near - delay) <= seekTolerance
+      ) {
+        calibration = {
+          delay,
+          leads: [],
+          anchorLeads: [],
+          clockOutlier: false,
+        };
+      }
+      if (calibration) {
+        const lead = video.currentTime - near;
+        if (!Number.isFinite(lead) || calibration.delay !== delay)
+          calibration = undefined;
+        else {
+          const { leads } = calibration;
+          if (located && sameSignal && calibration.baseline == null)
+            calibration.anchorLeads.push(lead);
+          leads.push(lead);
+          if (leads.length > 15) leads.shift();
+          if (leads.length === 15 && calibration.baseline == null) {
+            const baseline = medianLead(leads);
+            // A render-quantum step can affect the first clock read. Only
+            // use observations backed by a distinctive waveform as anchors.
+            if (
+              calibration.anchorLeads.some(
+                (value) => Math.abs(value - baseline) < 0.0035,
+              )
+            )
+              calibration.baseline = baseline;
+            else calibration = undefined;
+          }
+        }
+      }
+      const continuous =
+        !!calibration &&
+        sameSignal &&
+        (rechecking || !!handoff?.diagnostic.proactiveBlocks) &&
+        (located || (!prefixAudio && !nativeAudio)) &&
+        Math.abs(p.getCurrentTime() - near - delay) <= seekTolerance &&
+        comparableLevel(prefixProbe, nativeProbe);
       if (handoff) {
+        if (
+          handoff.diagnostic.proactiveBlocks &&
+          (!continuous ||
+            (!nativeOutputStarted && !stableClocks(ctx.currentTime)))
+        ) {
+          invalidateAlignment();
+          return;
+        }
         // Through bookkeeping, reject a fresh contradiction. After the gate
         // has opened, rejection leaves playback with the native player.
         // Queued copies of the last aligned prefix block provide no evidence.
@@ -2119,6 +2207,36 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           pairedMatches = 0;
         }
       } else pairedRun = 0;
+      // Pre-verify the already delayed native stream in parallel. Do not
+      // seek, change the delay or reserve either gate in the normal window.
+      if (rechecking && continuous) {
+        if (
+          !proactiveBlocks ||
+          Math.abs(spacing - analysisInterval) >= analysisInterval / 2
+        ) {
+          proactiveSince = near;
+          proactiveBlocks = 0;
+        }
+        proactiveBlocks++;
+        const covered = near - proactiveSince + analysisInterval;
+        if (
+          remaining <= 0.22 &&
+          remaining >= 0.1 &&
+          near >= 5 &&
+          proactiveBlocks >= 12 &&
+          proactiveBlocks * analysisInterval >= 0.8 &&
+          covered >= 0.8 &&
+          !shouldStopForPause() &&
+          ctx.state === 'running'
+        ) {
+          scheduleHandoff({
+            proactiveBlocks,
+            verifiedMs: Math.round(covered * 1000),
+            delayMs: Math.round(delay * 1000),
+          });
+          return;
+        }
+      } else proactiveBlocks = 0;
       if (!a || !b) return;
       const delta = (b.at - a.at) / sampleRate;
       if (Math.abs(delta) < 0.0015) {
@@ -2188,22 +2306,14 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
           (remaining > 1 || (!distinct && !paired))
         )
           return;
-        const at = ctx.currentTime + 0.075;
-        handoff = {
-          at,
-          diagnostic: {
-            differenceMs: Math.round(delta * 10000) / 10,
-            handoffEpoch: Date.now() + 75,
-            quality: Math.round(Math.min(a.quality, b.quality) * 100),
-            matches: alignedWindows.length,
-            tightRun,
-            pairedRun,
-            pairedMatches: pairedRun ? pairedMatches : 0,
-          },
-        };
-        bridgeGate.gain.setValueAtTime(0, at);
-        output.gate.gain.setValueAtTime(1, at);
-        add('handoff-scheduled', handoff.diagnostic);
+        scheduleHandoff({
+          differenceMs: Math.round(delta * 10000) / 10,
+          quality: Math.round(Math.min(a.quality, b.quality) * 100),
+          matches: alignedWindows.length,
+          tightRun,
+          pairedRun,
+          pairedMatches: pairedRun ? pairedMatches : 0,
+        });
         return;
       }
       alignedWindows.length = 0;
@@ -2212,6 +2322,7 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
       const requestedDelay = output.delay.delayTime.value + delta;
       if (requestedDelay >= 0 && requestedDelay < 1) {
         output.delay.delayTime.value = requestedDelay;
+        calibration = undefined;
         lastAdjust = ctx.currentTime;
       } else if (
         !nativeOutputStarted &&
@@ -2224,6 +2335,57 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         if (!seekNative(video.currentTime - delta + 0.38)) return;
         lastAdjust = ctx.currentTime + 0.15;
       }
+    }
+
+    // A whole cycle of a periodic signal can be inaudible to a phase
+    // comparison. Compare recent clock leads with the first calibrated
+    // window, filtering the occasional one-quantum clock reading jitter.
+    function medianLead(leads: number[]) {
+      return [...leads].sort((a, b) => a - b)[Math.floor(leads.length / 2)];
+    }
+
+    function stableClocks(now: number) {
+      if (
+        calibration?.baseline == null ||
+        !output ||
+        output.delay.delayTime.value !== calibration.delay
+      )
+        return false;
+      const elapsed = now - bridgeAt;
+      const drift = Math.abs(
+        video.currentTime - elapsed - calibration.baseline,
+      );
+      // A single outlying read during the 75 ms reservation can be caused
+      // by the audio clock ticking between the two reads. Never start on
+      // an outlier, accept consecutive ones or ignore a shifted median.
+      const outlier = drift >= 0.0035;
+      const stable =
+        drift < 0.006 &&
+        (!outlier || (!!handoff && !calibration.clockOutlier)) &&
+        Math.abs(medianLead(calibration.leads) - calibration.baseline) <
+          0.0015 &&
+        Math.abs(p.getCurrentTime() - elapsed - calibration.delay) <=
+          seekTolerance;
+      calibration.clockOutlier = outlier;
+      return stable;
+    }
+
+    function scheduleHandoff(diagnostic: Record<string, number>) {
+      if (!bridgeGate || !output || !clip) return;
+      const now = ctx.currentTime;
+      if (
+        diagnostic.proactiveBlocks &&
+        (bridgeAt + clip.duration - now < 0.1 || !stableClocks(now))
+      )
+        return;
+      const at = now + 0.075;
+      handoff = {
+        at,
+        diagnostic: { ...diagnostic, handoffEpoch: Date.now() + 75 },
+      };
+      bridgeGate.gain.setValueAtTime(0, at);
+      output.gate.gain.setValueAtTime(1, at);
+      add('handoff-scheduled', handoff.diagnostic);
     }
 
     function advancesByBlock(previous: number, next: number) {
@@ -2483,6 +2645,8 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
     function invalidateAlignment(event?: Event, drain = true) {
       analysisReady = false;
       pairedRun = 0;
+      calibration = undefined;
+      proactiveBlocks = 0;
       sourceEvidence = undefined;
       openingAnchor = undefined;
       if (recovery?.probe) {
@@ -3041,6 +3205,12 @@ export function createGaplessPlayback(isBlocked: () => boolean = () => false) {
         recoverPosition();
         return;
       }
+      if (
+        handoff?.diagnostic.proactiveBlocks &&
+        !nativeOutputStarted &&
+        !stableClocks(ctx.currentTime)
+      )
+        invalidateAlignment();
       if (handoff && ctx.currentTime >= handoff.at + 0.12) {
         completeHandoff();
         return;

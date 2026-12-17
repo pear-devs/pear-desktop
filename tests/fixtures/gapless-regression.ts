@@ -407,6 +407,7 @@ export async function regressionHarness(
       count = 24,
       playbackTime = model.clock,
       reuseBlock = false,
+      nativeGain = 1,
     ) {
       const initialClock = model.clock;
       for (let i = 0; i < count; i++) {
@@ -418,6 +419,8 @@ export async function regressionHarness(
           nativeOffset === null
             ? new Float32Array(2048)
             : block(at + nativeOffset);
+        if (nativeGain !== 1)
+          for (let j = 0; j < native.length; j++) native[j] *= nativeGain;
         emitBlock(probe, native, playbackTime + elapsed);
       }
     },
