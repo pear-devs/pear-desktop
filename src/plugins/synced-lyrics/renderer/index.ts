@@ -3,7 +3,7 @@ import { waitForElement } from '@/utils/wait-for-element';
 
 import { disposeReactiveRoot } from './reactive-root';
 import { setConfig, setCurrentTime } from './renderer';
-import { fetchLyrics } from './store';
+import { fetchLyrics, syncEnabledProviders } from './store';
 import { selectors, tabStates } from './utils';
 
 import type { SyncedLyricsPluginConfig } from '../types';
@@ -28,6 +28,7 @@ export const renderer = createRenderer<
 >({
   onConfigChange(newConfig) {
     setConfig(newConfig);
+    syncEnabledProviders();
   },
 
   observerCallback(mutations: MutationRecord[]) {

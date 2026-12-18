@@ -3,6 +3,7 @@ import { createPlugin } from '@/utils';
 
 import { backend } from './backend';
 import { menu } from './menu';
+import { defaultEnabledProviders } from './providers';
 import { renderer } from './renderer';
 import style from './style.css?inline';
 
@@ -21,6 +22,7 @@ export default createPlugin<
   addedVersion: '3.5.X',
   config: {
     enabled: false,
+    enabledProviders: { ...defaultEnabledProviders },
     preciseTiming: true,
     showLyricsEvenIfInexact: true,
     showTimeCodes: false,
