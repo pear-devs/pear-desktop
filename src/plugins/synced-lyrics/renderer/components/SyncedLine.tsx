@@ -5,6 +5,7 @@ import { type LineLyrics } from '@/plugins/synced-lyrics/types';
 
 import { _ytAPI } from '..';
 import { config, currentTime } from '../renderer';
+import { translate, translationEpoch } from '../translate';
 import {
   canonicalize,
   convertChineseCharacter,
@@ -95,12 +96,30 @@ export const SyncedLine = (props: SyncedLineProps) => {
 
   const [romanization, setRomanization] = createSignal('');
   createEffect(() => {
+    translationEpoch();
     const input = canonicalize(text());
     if (!config()?.romanization) return;
 
     romanize(input).then((result) => {
       setRomanization(canonicalize(result));
     });
+  });
+
+  const [translation, setTranslation] = createSignal('');
+  createEffect(() => {
+    translationEpoch();
+    const lang = config()?.translationLanguage;
+    const input = text();
+    setTranslation('');
+    if (!lang || !input) return;
+
+    translate(input, lang)
+      .then((result) => {
+        if (config()?.translationLanguage === lang && text() === input) {
+          setTranslation(result);
+        }
+      })
+      .catch(() => setTranslation(''));
   });
 
   return (
@@ -161,8 +180,37 @@ export const SyncedLine = (props: SyncedLineProps) => {
                 simplifyUnicode(text()) !== simplifyUnicode(romanization())
               }
             >
-              <span class="romaji">
+              <span class="romaji" dir="ltr">
                 <For each={romanization().split(' ')}>
+                  {(word, index) => {
+                    return (
+                      <span
+                        style={{
+                          'transition-delay': `${index() * 0.05}s`,
+                          'animation-delay': `${index() * 0.05}s`,
+                        }}
+                      >
+                        <yt-formatted-string
+                          text={{
+                            runs: [{ text: `${word} ` }],
+                          }}
+                        />
+                      </span>
+                    );
+                  }}
+                </For>
+              </span>
+            </Show>
+
+            <Show
+              when={
+                translation() &&
+                simplifyUnicode(text())?.toLowerCase() !==
+                  simplifyUnicode(translation())?.toLowerCase()
+              }
+            >
+              <span class="translation" dir="auto">
+                <For each={translation().split(' ')}>
                   {(word, index) => {
                     return (
                       <span
