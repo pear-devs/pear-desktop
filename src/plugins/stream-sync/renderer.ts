@@ -65,8 +65,16 @@ let applyingRemote = false;
 let remoteDispatchId = 0;
 let remoteGuardUntil = 0;
 let remoteReleaseTimer: ReturnType<typeof setTimeout> | null = null;
+// Number of handleApplyRemote dispatches currently running. Only the last
+// dispatch to finish may schedule the suppression release, so an older
+// timed-out dispatch cannot clear applyingRemote while a newer dispatch is
+// still running.
+let remoteDispatchInFlight = 0;
 let activeEchoTypes: Set<PlayerEventType> = new Set();
-let pendingManualToggle = false;
+// Explicitly queued manual toggle type (latest wins). Deriving the type from
+// snapshot.paused at flush time could mislabel a remote play echo as a manual
+// pause (or vice versa) when state changed during the suppression window.
+let pendingManualToggle: 'pause' | 'play' | null = null;
 let manualFlushTimer: ReturnType<typeof setTimeout> | null = null;
 let manualFlushAttempts = 0;
 let rateAdjusted = false;
@@ -255,7 +263,7 @@ function emitPlayerEvent(requestedType: PlayerEventType): void {
         // the dispatch so it cannot resume playback afterwards.
         remoteDispatchId += 1;
       }
-      queueManualToggle();
+      queueManualToggle(type);
     }
     return;
   }
@@ -414,6 +422,7 @@ async function handleApplyRemote(rawPayload: unknown): Promise<void> {
   if (typeof requestId !== 'string') return;
   const actions = sanitizeRemoteActions(rawPayload.actions);
   const dispatchId = ++remoteDispatchId;
+  remoteDispatchInFlight += 1;
   applyingRemote = true;
   remoteGuardUntil = Math.max(remoteGuardUntil, Date.now() + 250);
   activeEchoTypes = echoTypesForActions(actions);
@@ -425,6 +434,7 @@ async function handleApplyRemote(rawPayload: unknown): Promise<void> {
       await executeRemoteAction(action, dispatchId);
     }
   } finally {
+    remoteDispatchInFlight -= 1;
     if (remoteReleaseTimer) clearTimeout(remoteReleaseTimer);
     if (!ctx) {
       // Teardown won the race; stopRenderer already reset the suppression
@@ -432,11 +442,18 @@ async function handleApplyRemote(rawPayload: unknown): Promise<void> {
       applyingRemote = false;
     } else {
       remoteGuardUntil = Math.max(remoteGuardUntil, Date.now() + 250);
-      remoteReleaseTimer = setTimeout(() => {
-        remoteReleaseTimer = null;
-        applyingRemote = false;
-        remoteGuardUntil = Date.now() + 150;
-      }, 200);
+      // Only the last in-flight dispatch owns the suppression release: an
+      // older timed-out dispatch must not clear applyingRemote while a newer
+      // dispatch is still running. A dispatch cancelled by a genuine local
+      // pause also lands here with nothing else in flight, so the state
+      // cannot stay stuck suppressed.
+      if (remoteDispatchInFlight === 0) {
+        remoteReleaseTimer = setTimeout(() => {
+          remoteReleaseTimer = null;
+          applyingRemote = false;
+          remoteGuardUntil = Date.now() + 150;
+        }, 200);
+      }
       try {
         ctx.ipc.send(IPC.remoteApplied, requestId);
       } catch {
@@ -468,8 +485,10 @@ function echoTypesForActions(actions: RemoteAction[]): Set<PlayerEventType> {
  * dispatch was being applied, and schedules a flush once the suppression
  * window closes.
  */
-function queueManualToggle(): void {
-  pendingManualToggle = true;
+function queueManualToggle(toggle: 'pause' | 'play'): void {
+  // Latest toggle wins: a pause following a play during the window (or vice
+  // versa) should only report the last one.
+  pendingManualToggle = toggle;
   if (manualFlushTimer) return;
   manualFlushAttempts = 0;
   manualFlushTimer = setTimeout(flushPendingManualToggle, 150);
@@ -477,12 +496,13 @@ function queueManualToggle(): void {
 
 function flushPendingManualToggle(): void {
   manualFlushTimer = null;
-  if (!ctx || !pendingManualToggle) return;
+  const queued = pendingManualToggle;
+  if (!ctx || queued === null) return;
   if (isApplyingRemote()) {
     // Suppression window still open (or a new dispatch started); retry with
     // a bound so a stuck state cannot spin forever.
     if (manualFlushAttempts >= 20) {
-      pendingManualToggle = false;
+      pendingManualToggle = null;
       manualFlushAttempts = 0;
       return;
     }
@@ -490,14 +510,15 @@ function flushPendingManualToggle(): void {
     manualFlushTimer = setTimeout(flushPendingManualToggle, 150);
     return;
   }
-  pendingManualToggle = false;
+  pendingManualToggle = null;
   manualFlushAttempts = 0;
   // Report the live player state at flush time so a toggle made during the
-  // window cannot go stale (e.g. the user already toggled back).
+  // window cannot go stale (e.g. the user already toggled back), but send the
+  // explicitly queued type: deriving it from snapshot.paused could mislabel a
+  // remote play echo as a manual pause when state changed mid-window.
   const snapshot = buildSnapshot('manual_toggle');
-  const type: PlayerEventType = snapshot.paused ? 'pause' : 'play';
   try {
-    ctx.ipc.send(IPC.playerEvent, { type, snapshot });
+    ctx.ipc.send(IPC.playerEvent, { type: queued, snapshot });
   } catch {
     // Renderer shutting down.
   }
@@ -1665,7 +1686,7 @@ function stopRenderer(context: RendererContext<StreamSyncConfig>): void {
   remoteDispatchId += 1;
   remoteGuardUntil = 0;
   activeEchoTypes.clear();
-  pendingManualToggle = false;
+  pendingManualToggle = null;
   manualFlushAttempts = 0;
   if (manualFlushTimer) {
     clearTimeout(manualFlushTimer);

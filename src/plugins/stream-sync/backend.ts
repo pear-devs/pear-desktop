@@ -10,6 +10,7 @@ import { app } from 'electron';
 
 import { createBackend } from '@/utils';
 
+import { takePendingInviteUrls } from './invite-buffer';
 import {
   deriveDirectoryKey,
   deriveRelayKey,
@@ -1072,6 +1073,10 @@ class SyncEngine {
       // Drain the unread body so fetchWithTimeout releases its controller
       // instead of retaining it until engine stop.
       await res.text().catch(() => undefined);
+      // Draining the body above yields to the event loop; the engine may have
+      // stopped or been restarted meanwhile, so re-check before starting the
+      // host session under a stale epoch.
+      if (epoch !== this.epoch || !this.running) return;
 
       this.beginHostSession(epoch);
 
@@ -2481,6 +2486,11 @@ export const backend = createBackend<object, StreamSyncConfig>({
     app.on('open-url', onOpenUrl);
 
     startEngineFor(ctx, activeConfig);
+    // Replay invite URLs buffered by the early open-url listener in
+    // src/index.ts (macOS cold launch), then fall back to argv scanning.
+    for (const url of takePendingInviteUrls()) {
+      if (handleInviteUri(url)) break;
+    }
     for (const arg of process.argv) {
       if (handleInviteUri(arg)) break;
     }
