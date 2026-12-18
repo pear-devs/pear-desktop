@@ -10,12 +10,14 @@ export const APP_PROTOCOL =
 let protocolHandler: ((cmd: string, ...args: string[]) => void) | undefined;
 
 export function setupProtocolHandler(win: BrowserWindow) {
-  if (process.defaultApp && process.argv.length >= 2) {
-    app.setAsDefaultProtocolClient(APP_PROTOCOL, process.execPath, [
-      path.resolve(process.argv[1]),
-    ]);
-  } else {
-    app.setAsDefaultProtocolClient(APP_PROTOCOL);
+  for (const proto of [APP_PROTOCOL, "pear"]) {
+    if (process.defaultApp && process.argv.length >= 2) {
+      app.setAsDefaultProtocolClient(proto, process.execPath, [
+        path.resolve(process.argv[1]),
+      ]);
+    } else {
+      app.setAsDefaultProtocolClient(proto);
+    }
   }
 
   const songControls = getSongControls(win);

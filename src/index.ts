@@ -773,6 +773,15 @@ app.whenReady().then(async () => {
   setupProtocolHandler(mainWindow);
 
   app.on('second-instance', (_, commandLine) => {
+    const pearArgv = commandLine.find((arg) => arg.toLowerCase().startsWith("pear://"));
+    if (pearArgv) {
+      if (mainWindow) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        if (!mainWindow.isVisible()) mainWindow.show();
+        mainWindow.focus();
+      }
+      return;
+    }
     const uri = `${APP_PROTOCOL}://`;
     const protocolArgv = commandLine.find((arg) => arg.startsWith(uri));
     if (protocolArgv) {

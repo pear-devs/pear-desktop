@@ -112,5 +112,10 @@ snap:
   slots:
     - mpris:
         interface: mpris
+protocols:
+  - name: Pear Desktop
+    schemes:
+      - youtubemusic
+      - pear
 directories:
   output: ./pack/
