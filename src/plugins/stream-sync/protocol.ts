@@ -248,6 +248,11 @@ export function validateRelayOrigin(
   } catch {
     return null;
   }
+  // Node preserves trailing dots in hostnames ("https://localhost./" keeps
+  // "localhost."), which would slip past the local/private checks below.
+  if (url.hostname.endsWith('.')) {
+    url.hostname = url.hostname.replace(/\.+$/, '');
+  }
   if (url.username || url.password || url.search || url.hash) return null;
   if (url.pathname !== '' && url.pathname !== '/') return null;
 

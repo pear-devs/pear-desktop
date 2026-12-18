@@ -62,6 +62,10 @@ let status: EngineStatus | null = null;
 let applyingRemote = false;
 let remoteGuardUntil = 0;
 let remoteReleaseTimer: ReturnType<typeof setTimeout> | null = null;
+let activeEchoTypes: Set<PlayerEventType> = new Set();
+let pendingManualToggle = false;
+let manualFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let manualFlushAttempts = 0;
 let rateAdjusted = false;
 let pendingLoad: { videoId: string; startSeconds: number } | null = null;
 
@@ -71,10 +75,12 @@ let lastTitle: string | null = null;
 
 let domListeners: Array<{ type: string; listener: EventListener }> = [];
 let apiListenersAttached = false;
+let videoDataListener: (() => void) | null = null;
 
 let panel: HTMLElement | null = null;
 let ui: PanelUI | null = null;
 let directory: DirectoryPayload | null = null;
+let directoryRequestId = 0;
 let directoryOrigin = '';
 let directoryLoading = false;
 let directoryError: string | null = null;
@@ -232,11 +238,19 @@ function emitPlayerEvent(requestedType: PlayerEventType): void {
   if (!ctx) return;
   const snapshot = buildSnapshot(requestedType);
   const { changed } = updateTrackIdentity(snapshot);
-  if (applyingRemote || Date.now() < remoteGuardUntil) return;
   const type: PlayerEventType =
     changed && requestedType !== 'track_change'
       ? 'track_change'
       : requestedType;
+  if (applyingRemote || Date.now() < remoteGuardUntil) {
+    // A remote dispatch is in flight. Echoes of that dispatch are dropped,
+    // but a genuine play/pause toggle by the user must not be lost: queue it
+    // and flush once the suppression window closes.
+    if ((type === 'play' || type === 'pause') && !activeEchoTypes.has(type)) {
+      queueManualToggle();
+    }
+    return;
+  }
   const event: PlayerEvent = { type, snapshot };
   try {
     ctx.ipc.send(IPC.playerEvent, event);
@@ -383,6 +397,7 @@ async function handleApplyRemote(rawPayload: unknown): Promise<void> {
   const actions = sanitizeRemoteActions(rawPayload.actions);
   applyingRemote = true;
   remoteGuardUntil = Math.max(remoteGuardUntil, Date.now() + 250);
+  activeEchoTypes = echoTypesForActions(actions);
   if (remoteReleaseTimer) clearTimeout(remoteReleaseTimer);
   try {
     for (const action of actions) {
@@ -401,6 +416,60 @@ async function handleApplyRemote(rawPayload: unknown): Promise<void> {
     } catch {
       // Ignore shutdown races.
     }
+  }
+}
+
+/** Player event types a dispatch is expected to echo back from the DOM. */
+function echoTypesForActions(actions: RemoteAction[]): Set<PlayerEventType> {
+  const types = new Set<PlayerEventType>();
+  for (const action of actions) {
+    if (action.type === 'load') {
+      types.add('state');
+      types.add('track_change');
+    } else {
+      types.add(action.type);
+    }
+  }
+  return types;
+}
+
+/**
+ * Queues a genuine play/pause toggle that was suppressed while a remote
+ * dispatch was being applied, and schedules a flush once the suppression
+ * window closes.
+ */
+function queueManualToggle(): void {
+  pendingManualToggle = true;
+  if (manualFlushTimer) return;
+  manualFlushAttempts = 0;
+  manualFlushTimer = setTimeout(flushPendingManualToggle, 150);
+}
+
+function flushPendingManualToggle(): void {
+  manualFlushTimer = null;
+  if (!ctx || !pendingManualToggle) return;
+  if (isApplyingRemote()) {
+    // Suppression window still open (or a new dispatch started); retry with
+    // a bound so a stuck state cannot spin forever.
+    if (manualFlushAttempts >= 20) {
+      pendingManualToggle = false;
+      manualFlushAttempts = 0;
+      return;
+    }
+    manualFlushAttempts += 1;
+    manualFlushTimer = setTimeout(flushPendingManualToggle, 150);
+    return;
+  }
+  pendingManualToggle = false;
+  manualFlushAttempts = 0;
+  // Report the live player state at flush time so a toggle made during the
+  // window cannot go stale (e.g. the user already toggled back).
+  const snapshot = buildSnapshot('manual_toggle');
+  const type: PlayerEventType = snapshot.paused ? 'pause' : 'play';
+  try {
+    ctx.ipc.send(IPC.playerEvent, { type, snapshot });
+  } catch {
+    // Renderer shutting down.
   }
 }
 
@@ -471,8 +540,20 @@ function activeDirectoryOrigin(): string {
 
 function updateConfig(patch: Partial<Omit<StreamSyncConfig, 'enabled'>>): void {
   if (!ctx) return;
+  const previousOrigin = activeDirectoryOrigin();
+  const wasOff = config.mode === 'off';
   config = normalizeConfig({ ...config, ...patch });
   syncConfigUI();
+  // The directory is fetched per origin; reload (or clear) when the effective
+  // origin changes so the list never shows rooms from a stale relay. Also
+  // load on an off→active transition when nothing was fetched at startup.
+  const nextOrigin = activeDirectoryOrigin();
+  if (
+    nextOrigin !== previousOrigin ||
+    (!wasOff && config.mode !== 'off' && directory === null)
+  ) {
+    loadDirectory().catch(() => {});
+  }
   Promise.resolve(ctx.setConfig(patch)).catch((err: unknown) => {
     showFeedback(
       `Could not save settings: ${err instanceof Error ? err.message : String(err)}`,
@@ -1001,6 +1082,7 @@ async function joinRandomRoom(): Promise<void> {
 async function loadDirectory(): Promise<void> {
   if (!ctx) return;
   const chosen = activeDirectoryOrigin();
+  const requestId = ++directoryRequestId;
   if (!chosen) {
     directoryOrigin = '';
     directory = null;
@@ -1018,6 +1100,9 @@ async function loadDirectory(): Promise<void> {
       IPC.fetchDirectory,
       chosen,
     )) as DirectoryFetchResult;
+    // A newer loadDirectory() call may have superseded this one while the
+    // invoke was in flight; drop stale responses.
+    if (requestId !== directoryRequestId) return;
     if (result.ok && result.payload) {
       directory = result.payload;
       directoryOrigin = result.origin ?? chosen;
@@ -1027,11 +1112,14 @@ async function loadDirectory(): Promise<void> {
       directoryError = result.error ?? 'Directory request failed.';
     }
   } catch (err) {
+    if (requestId !== directoryRequestId) return;
     directory = null;
     directoryError = `Directory request failed: ${err instanceof Error ? err.message : String(err)}`;
   } finally {
-    directoryLoading = false;
-    renderDirectory();
+    if (requestId === directoryRequestId) {
+      directoryLoading = false;
+      renderDirectory();
+    }
   }
 }
 
@@ -1492,7 +1580,10 @@ async function startRenderer(
   renderStatus();
   renderDirectory();
   emitPlayerEvent('state');
-  if (activeDirectoryOrigin()) loadDirectory().catch(() => {});
+  // Skip the directory fetch when sync is off (and there is no origin to
+  // load anyway); switching modes re-triggers it via updateConfig.
+  if (config.mode !== 'off' && activeDirectoryOrigin())
+    loadDirectory().catch(() => {});
 }
 
 function stopRenderer(context: RendererContext<StreamSyncConfig>): void {
@@ -1521,6 +1612,14 @@ function stopRenderer(context: RendererContext<StreamSyncConfig>): void {
     setPlaybackRate(1);
     rateAdjusted = false;
   }
+  if (videoDataListener && playerApi) {
+    try {
+      playerApi.removeEventListener('videodatachange', videoDataListener);
+    } catch {
+      // Player API may already be torn down.
+    }
+  }
+  videoDataListener = null;
   if (panel) {
     panel.remove();
     panel = null;
@@ -1531,6 +1630,13 @@ function stopRenderer(context: RendererContext<StreamSyncConfig>): void {
   pendingLoad = null;
   applyingRemote = false;
   remoteGuardUntil = 0;
+  activeEchoTypes.clear();
+  pendingManualToggle = false;
+  manualFlushAttempts = 0;
+  if (manualFlushTimer) {
+    clearTimeout(manualFlushTimer);
+    manualFlushTimer = null;
+  }
   status = null;
   directory = null;
   directoryOrigin = '';
@@ -1562,9 +1668,10 @@ function onPlayerApiReady(api: MusicPlayer): void {
   playerApi = api;
   if (!apiListenersAttached && typeof api.addEventListener === 'function') {
     apiListenersAttached = true;
-    api.addEventListener('videodatachange', () => {
+    videoDataListener = () => {
       window.setTimeout(() => emitPlayerEvent('state'), 0);
-    });
+    };
+    api.addEventListener('videodatachange', videoDataListener);
   }
   if (pendingLoad && typeof api.loadVideoById === 'function') {
     const load = pendingLoad;

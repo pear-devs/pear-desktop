@@ -20,9 +20,11 @@ export const menu = async (
   const invite = buildInviteLink(config.room, config.relay);
 
   const update = (patch: Partial<Omit<StreamSyncConfig, 'enabled'>>): void => {
-    Promise.resolve(ctx.setConfig(patch)).catch((err: unknown) => {
-      console.error('[stream-sync] set config failed:', err);
-    });
+    Promise.resolve(ctx.setConfig(patch))
+      .then(() => ctx.refresh())
+      .catch((err: unknown) => {
+        console.error('[stream-sync] set config failed:', err);
+      });
   };
   const setMode = (mode: StreamSyncMode): void => update({ mode });
 
@@ -94,8 +96,12 @@ export const menu = async (
     {
       label: invite ? 'Copy Invite Link' : 'Copy Invite Link (set room first)',
       enabled: invite.length > 0,
-      click() {
-        if (invite) clipboard.writeText(invite);
+      async click() {
+        // Recompute from fresh config: this template can outlive a room or
+        // relay change made elsewhere (settings panel, another window).
+        const fresh = normalizeConfig(await ctx.getConfig());
+        const link = buildInviteLink(fresh.room, fresh.relay);
+        if (link) clipboard.writeText(link);
       },
     },
     {

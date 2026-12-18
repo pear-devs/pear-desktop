@@ -7,33 +7,42 @@ Synchronized playback for Pear Desktop: one person hosts, everyone else follows.
 By default, StreamSync uses a shared community relay (`https://streamsync-relay.streamsync-app.workers.dev`). If you host large watch-parties or streams, setting up your own private Cloudflare relay takes about 3 minutes and avoids shared daily limits.
 
 ### Free vs. Paid Cloudflare Plans
+
 - **Workers Free ($0/month):** Includes 100,000 requests/day and SQLite Durable Objects. Great for friend groups and small rooms (automatically uses HTTP polling if a room gets busy).
 - **Workers Paid ($5/month):** Includes 10M requests/month. Best for large streams and public rooms (keeps everyone on real-time WebSockets).
 
 ### Step-by-Step Setup (Windows, macOS, & Linux)
 
 #### 1. Install Prerequisites
+
 - **Node.js (Required):** Download and install the LTS version from [nodejs.org](https://nodejs.org).
-- **Git (Optional):** Install from [git-scm.com](https://git-scm.com), or simply click **Code -> Download ZIP** on this GitHub page and extract it.
+- **Git (Optional):** Install from [git-scm.com](https://git-scm.com), or click **Code -> Download ZIP** on the [StreamSync repository](https://github.com/MarijuanJii/streamsync) and extract it. The archive extracts to a `streamsync` folder; the relay lives in its `relay/` subdirectory.
 
 #### 2. Create a Free Cloudflare Account
+
 - Sign up at [https://cloudflare.com](https://cloudflare.com). A free `*.workers.dev` subdomain is included automatically—you do not need to buy a domain.
 
 #### 3. Open Your Terminal in the Relay Folder
+
 - **Windows:** Open the extracted `streamsync` folder, click the address bar at the top, type `powershell`, and press **Enter**.
 - **macOS / Linux:** Open Terminal and `cd` into your downloaded `streamsync` folder.
 
 Move into the `relay` folder:
+
 ```bash
 cd relay
 ```
 
 #### 4. Log In and Deploy
+
 First, log in to Cloudflare (opens your browser—click **Allow**):
+
 ```bash
 npx -y wrangler login
 ```
+
 Then deploy with **one command** matching your Cloudflare plan:
+
 - **Free plan ($0/mo):**
   ```bash
   npx -y wrangler deploy
@@ -46,4 +55,5 @@ Then deploy with **one command** matching your Cloudflare plan:
 Wrangler automatically provisions the SQLite Durable Objects (`RoomDurableObject` and `DirectoryDurableObject`) and prints your personal URL (e.g., `https://streamsync-relay.<your-name>.workers.dev`).
 
 #### 5. Connect StreamSync
+
 Copy your new `*.workers.dev` URL and paste it into **Relay origin** (and **Directory relay**) inside the StreamSync panel. Any invite link you copy will now automatically use your private relay!

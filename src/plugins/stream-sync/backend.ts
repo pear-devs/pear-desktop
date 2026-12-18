@@ -69,6 +69,8 @@ const SNAPSHOT_TIMEOUT_MS = 700;
 const WS_OPEN = 1;
 /** Host keeps at most this many pending listener suggestions (oldest dropped). */
 const MAX_PENDING_SUGGESTIONS = 10;
+/** Overall deadline for suggestTrack's optional oembed/watch metadata lookup. */
+const SUGGEST_META_TIMEOUT_MS = 6_000;
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -162,11 +164,66 @@ async function fetchWithTimeout(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   controllers.add(controller);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } finally {
+  let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
     clearTimeout(timer);
     controllers.delete(controller);
+  };
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    if (!res.body) {
+      release();
+      return res;
+    }
+    // Keep the abort timer armed until response bodies finish reading so a
+    // stalled body cannot hang callers (json/text/error text) indefinitely.
+    const keepAlive =
+      <T>(read: () => Promise<T>): (() => Promise<T>) =>
+      async () => {
+        try {
+          return await read();
+        } finally {
+          release();
+        }
+      };
+    res.json = keepAlive(res.json.bind(res));
+    res.text = keepAlive(res.text.bind(res));
+    return res;
+  } catch (err) {
+    release();
+    throw err;
+  }
+}
+
+/** Parses a Retry-After header (delta-seconds or HTTP-date), clamped to 10min. */
+function retryAfterMs(res: Response): number {
+  const header = res.headers.get('retry-after') ?? '';
+  const seconds = Number.parseInt(header.trim(), 10);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(seconds, 600) * 1_000;
+  }
+  const when = Date.parse(header);
+  if (Number.isFinite(when)) {
+    return Math.min(Math.max(when - Date.now(), 1_000), 600_000);
+  }
+  return 30_000;
+}
+
+/** Fire-and-forget fetch with its own timeout for shutdown-time best effort. */
+async function fetchBestEffort(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    res.body?.cancel().catch(() => undefined);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -248,7 +305,8 @@ function parseDirectoryPayload(raw: unknown): DirectoryPayload | null {
     if (!room) continue;
     if (!isValidDirectoryTag(item.tag)) continue;
     if (typeof item.relay_url !== 'string') continue;
-    const relayUrl = normalizeOrigin(item.relay_url);
+    // Directory entries are remote input: validate strictly (no dev loopback).
+    const relayUrl = validateRelayOrigin(item.relay_url);
     if (!relayUrl) continue;
     if (!isFiniteNumber(item.started_at)) continue;
     const status: RoomStatus =
@@ -381,6 +439,9 @@ class SyncEngine {
   private hasPublished = false;
   private directoryListed = false;
   private hostPublishChain: Promise<void> = Promise.resolve();
+  /** Host-wide publish cooldown (set on relay 429, honors Retry-After). */
+  private hostPublishBlockedUntil = 0;
+  private hostCooldownTimer: ReturnType<typeof setTimeout> | null = null;
   private hostKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private hostSeekTimer: ReturnType<typeof setTimeout> | null = null;
   /** Host's own room socket: receives listener track suggestions. */
@@ -678,9 +739,10 @@ class SyncEngine {
       packet.is_playing === false ||
       packet.status === 'idle' ||
       packet.status === 'ad_break';
-    const livePos = paused
-      ? packet.pos
-      : Math.max(0, this.targetPosFor(packet, now));
+    // Report raw host progress: the Stream Mode offset only shifts local
+    // playback targets (targetPosFor), not what the UI shows.
+    const driftSec = (now + this.clockOffsetMs - packet.server_stamp) / 1_000;
+    const livePos = paused ? packet.pos : Math.max(0, packet.pos + driftSec);
     return {
       videoId: packet.video_id,
       title: packet.title,
@@ -1079,15 +1141,22 @@ class SyncEngine {
     overrideSnapshot?: PlayerSnapshot,
   ): void {
     if (!this.running || !this.claimed) return;
+    if (Date.now() < this.hostPublishBlockedUntil) {
+      // Rate-limited: drop this publish — the trailing cooldown publish sends
+      // the newest state once the relay allows again.
+      return;
+    }
     const epoch = this.epoch;
     this.hostPublishChain = this.hostPublishChain
       .then(async () => {
         if (epoch !== this.epoch || !this.running || !this.claimed) return;
+        if (Date.now() < this.hostPublishBlockedUntil) return;
         const snapshot =
           overrideSnapshot ??
           this.snapshot ??
           (await this.requestSnapshot(SNAPSHOT_TIMEOUT_MS));
         if (!snapshot || epoch !== this.epoch) return;
+        if (Date.now() < this.hostPublishBlockedUntil) return;
         await this.publishHostState(reason, snapshot, epoch);
       })
       .catch((err: unknown) => {
@@ -1157,7 +1226,10 @@ class SyncEngine {
     );
     if (epoch !== this.epoch) return;
     if (res.status === 429) {
-      throw new Error('Relay rate-limited (429) — backing off.');
+      this.error = 'Relay rate-limited (429) — backing off.';
+      this.startHostPublishCooldown(res, epoch);
+      this.emitStatus(true);
+      return;
     }
     if (!res.ok) {
       throw new Error(
@@ -1175,6 +1247,20 @@ class SyncEngine {
 
     if (epoch !== this.epoch || !this.claimed) return;
     await this.checkinExternalDirectory(status, snapshot, packet, epoch);
+  }
+
+  /** Enforces a host-wide publish cooldown after a relay 429. */
+  private startHostPublishCooldown(res: Response, epoch: number): void {
+    const waitMs = retryAfterMs(res);
+    this.hostPublishBlockedUntil = Date.now() + waitMs;
+    if (this.hostCooldownTimer) clearTimeout(this.hostCooldownTimer);
+    this.hostCooldownTimer = setTimeout(() => {
+      this.hostCooldownTimer = null;
+      this.hostPublishBlockedUntil = 0;
+      if (epoch !== this.epoch || !this.running || !this.claimed) return;
+      // One trailing publish so only the newest state is sent.
+      this.enqueueHostPublish('state');
+    }, waitMs);
   }
 
   private async checkinExternalDirectory(
@@ -1240,24 +1326,30 @@ class SyncEngine {
     relayKey: string,
     snapshot: PlayerSnapshot | null,
   ): Promise<void> {
+    // Runs during stop() after engine controllers are cleared, so these use
+    // fetchBestEffort with their own independent timeouts.
     try {
-      await fetch(`${this.relayOrigin}/rooms/${this.room}/state`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'authorization': `Bearer ${relayKey}`,
+      await fetchBestEffort(
+        `${this.relayOrigin}/rooms/${this.room}/state`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'authorization': `Bearer ${relayKey}`,
+          },
+          body: JSON.stringify({
+            status: 'idle',
+            video_id: snapshot?.videoId ?? null,
+            artist: snapshot?.artist ?? null,
+            title: snapshot?.title ?? null,
+            duration_s: snapshot?.duration ?? null,
+            pos: snapshot?.currentTime ?? 0,
+            is_playing: false,
+            listed: false,
+          }),
         },
-        body: JSON.stringify({
-          status: 'idle',
-          video_id: snapshot?.videoId ?? null,
-          artist: snapshot?.artist ?? null,
-          title: snapshot?.title ?? null,
-          duration_s: snapshot?.duration ?? null,
-          pos: snapshot?.currentTime ?? 0,
-          is_playing: false,
-          listed: false,
-        }),
-      });
+        8_000,
+      );
     } catch {
       // Best-effort graceful host shutdown.
     }
@@ -1268,19 +1360,23 @@ class SyncEngine {
     ) {
       try {
         const directoryKey = await this.directoryKeyPromise;
-        await fetch(`${this.directoryOrigin}/directory/checkin`, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'authorization': `Bearer ${directoryKey}`,
+        await fetchBestEffort(
+          `${this.directoryOrigin}/directory/checkin`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'authorization': `Bearer ${directoryKey}`,
+            },
+            body: JSON.stringify({
+              room: this.room,
+              tag: this.config.tag,
+              relay_url: this.relayOrigin,
+              status: 'idle',
+            }),
           },
-          body: JSON.stringify({
-            room: this.room,
-            tag: this.config.tag,
-            relay_url: this.relayOrigin,
-            status: 'idle',
-          }),
-        });
+          8_000,
+        );
       } catch {
         // Best-effort directory delist.
       }
@@ -1292,6 +1388,11 @@ class SyncEngine {
       clearInterval(this.hostKeepaliveTimer);
       this.hostKeepaliveTimer = null;
     }
+    if (this.hostCooldownTimer) {
+      clearTimeout(this.hostCooldownTimer);
+      this.hostCooldownTimer = null;
+    }
+    this.hostPublishBlockedUntil = 0;
     this.cancelHostSeek();
     this.closeHostWs();
   }
@@ -1454,10 +1555,18 @@ class SyncEngine {
         : this.config.displayName.trim();
     const displayName = rawSender.slice(0, 24);
     let title: string | undefined;
+    // Bound the optional metadata lookup with one shared deadline so a slow
+    // oembed/watch fetch cannot stall the suggestion indefinitely.
+    const metaController = new AbortController();
+    const metaTimer = setTimeout(
+      () => metaController.abort(),
+      SUGGEST_META_TIMEOUT_MS,
+    );
     try {
       const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
       const res = await fetch(
         `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(watchUrl)}`,
+        { signal: metaController.signal },
       );
       if (res.ok) {
         const meta = (await res.json()) as {
@@ -1476,7 +1585,9 @@ class SyncEngine {
         }
       }
       if (!title) {
-        const pageRes = await fetch(watchUrl);
+        const pageRes = await fetch(watchUrl, {
+          signal: metaController.signal,
+        });
         if (pageRes.ok) {
           const html = await pageRes.text();
           const m = /<title>([^<]+)<\/title>/i.exec(html);
@@ -1490,6 +1601,15 @@ class SyncEngine {
       }
     } catch {
       // Optional metadata lookup; fall back to videoId if unavailable.
+    } finally {
+      clearTimeout(metaTimer);
+    }
+    // The socket may have closed or been replaced during the metadata lookup.
+    if (this.ws !== ws || ws.readyState !== WS_OPEN) {
+      return {
+        ok: false,
+        error: 'Relay connection closed while fetching track info.',
+      };
     }
     try {
       ws.send(
@@ -1533,6 +1653,7 @@ class SyncEngine {
     this.emitStatus(true);
     if (action === 'play' && suggestion) {
       const ep = this.epoch;
+      const suggestedVideoId = suggestion.videoId;
       this.dispatchRemote(
         [
           { type: 'load', videoId: suggestion.videoId, startSeconds: 0 },
@@ -1544,8 +1665,20 @@ class SyncEngine {
         .then(async () => {
           await new Promise((r) => setTimeout(r, 700));
           if (ep !== this.epoch || !this.running) return;
-          await this.requestSnapshot(500);
+          const snapshot = await this.requestSnapshot(500);
           this.emitStatus(true);
+          // The renderer may drop player events while applying the remote
+          // action, so publish only once the snapshot confirms the suggested
+          // track is actually loaded and playing in this session.
+          if (
+            !snapshot ||
+            ep !== this.epoch ||
+            snapshot.videoId !== suggestedVideoId ||
+            snapshot.paused
+          ) {
+            return;
+          }
+          this.enqueueHostPublish('track_change', snapshot);
         })
         .catch(() => {});
     }
@@ -1651,7 +1784,7 @@ class SyncEngine {
         this.emitStatus();
         if (
           this.lastPacket &&
-          this.lastPacket.status === 'live' &&
+          this.lastPacket.is_playing === true &&
           !this.manualPause
         ) {
           const actions = this.computeDriftActions(this.lastPacket, now);
@@ -1875,7 +2008,9 @@ class SyncEngine {
     }
 
     await this.requestSnapshot(400);
-    if (epoch !== this.epoch) return;
+    // A newer packet may have arrived while the snapshot was in flight; a
+    // superseded packet (e.g. a stale idle) must not pause newer playback.
+    if (epoch !== this.epoch || this.lastPacket !== packet) return;
     const snap = this.snapshot;
 
     if (packet.status === 'ad_break' || packet.status === 'idle') {
@@ -1910,6 +2045,25 @@ class SyncEngine {
             { type: 'rate', rate: 1 },
             { type: 'pause' },
           ],
+          epoch,
+        );
+      } else if (this.forceSnapOnce && snap?.videoId === packet.video_id) {
+        // Snap back while both sides are paused: seek to the host position
+        // without resuming playback.
+        this.forceSnapOnce = false;
+        await this.dispatchRemote(
+          [{ type: 'seek', seconds: Math.max(0, packet.pos) }],
+          epoch,
+        );
+      } else if (
+        !this.manualPause &&
+        packet.video_id !== null &&
+        snap?.videoId === packet.video_id &&
+        Math.abs(snap.currentTime - packet.pos) > DRIFT_IGNORE_S
+      ) {
+        // Host seeked while paused: follow the new position without resuming.
+        await this.dispatchRemote(
+          [{ type: 'seek', seconds: Math.max(0, packet.pos) }],
           epoch,
         );
       } else if (!this.manualPause && snap?.paused !== true) {
@@ -2200,6 +2354,61 @@ function startEngineFor(
   next.start();
 }
 
+function handleInviteUri(rawUrl: string): boolean {
+  if (!backendContext) return false;
+  const lower = rawUrl.toLowerCase();
+  if (!lower.startsWith('pear://') && !lower.startsWith('youtubemusic://')) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  const action = (
+    parsed.hostname || parsed.pathname.replace(/^\/+/, '')
+  ).toLowerCase();
+  if (action !== 'join') return false;
+  const room = (parsed.searchParams.get('room') ?? '').trim().toLowerCase();
+  if (!validRoomId(room)) return false;
+  const relayParam = (parsed.searchParams.get('relay') ?? '').trim();
+  const nextPatch: Partial<StreamSyncConfig> = {
+    mode: 'listener',
+    room,
+  };
+  const validRelay = validateRelayOrigin(relayParam);
+  if (validRelay !== null) {
+    nextPatch.relay = validRelay;
+  }
+  const updated = normalizeConfig({ ...activeConfig, ...nextPatch });
+  activeConfig = updated;
+  Promise.resolve(backendContext.setConfig(nextPatch)).catch(() => undefined);
+  startEngineFor(backendContext, activeConfig);
+  if (backendContext.window && !backendContext.window.isDestroyed()) {
+    if (backendContext.window.isMinimized()) backendContext.window.restore();
+    backendContext.window.show();
+    backendContext.window.focus();
+  }
+  return true;
+}
+
+// Stable module-level references so start()/stop() add/remove the exact same
+// listeners (no leaked handlers across plugin restarts).
+const onSecondInstance = (_event: unknown, argv: string[]): void => {
+  for (const arg of argv) {
+    if (handleInviteUri(arg)) break;
+  }
+};
+const onOpenUrl = (
+  event: { preventDefault?: () => void },
+  url: string,
+): void => {
+  if (handleInviteUri(url)) {
+    event.preventDefault?.();
+  }
+};
+
 export const backend = createBackend<object, StreamSyncConfig>({
   async start(ctx) {
     backendContext = ctx;
@@ -2244,61 +2453,6 @@ export const backend = createBackend<object, StreamSyncConfig>({
         },
     );
 
-    const handleInviteUri = (rawUrl: string): boolean => {
-      if (!backendContext) return false;
-      const lower = rawUrl.toLowerCase();
-      if (
-        !lower.startsWith('pear://') &&
-        !lower.startsWith('youtubemusic://')
-      ) {
-        return false;
-      }
-      let parsed: URL;
-      try {
-        parsed = new URL(rawUrl);
-      } catch {
-        return false;
-      }
-      const action = (
-        parsed.hostname || parsed.pathname.replace(/^\/+/, '')
-      ).toLowerCase();
-      if (action !== 'join') return false;
-      const room = (parsed.searchParams.get('room') ?? '').trim().toLowerCase();
-      if (!validRoomId(room)) return false;
-      const relayParam = (parsed.searchParams.get('relay') ?? '').trim();
-      const nextPatch: Partial<StreamSyncConfig> = {
-        mode: 'listener',
-        room,
-      };
-      const validRelay = validateRelayOrigin(relayParam);
-      if (validRelay !== null) {
-        nextPatch.relay = validRelay;
-      }
-      const updated = normalizeConfig({ ...activeConfig, ...nextPatch });
-      activeConfig = updated;
-      Promise.resolve(backendContext.setConfig(nextPatch)).catch(
-        () => undefined,
-      );
-      startEngineFor(backendContext, activeConfig);
-      if (backendContext.window && !backendContext.window.isDestroyed()) {
-        if (backendContext.window.isMinimized())
-          backendContext.window.restore();
-        backendContext.window.show();
-        backendContext.window.focus();
-      }
-      return true;
-    };
-
-    const onSecondInstance = (_event: unknown, argv: string[]) => {
-      for (const arg of argv) {
-        if (handleInviteUri(arg)) break;
-      }
-    };
-    const onOpenUrl = (event: { preventDefault?: () => void }, url: string) => {
-      if (handleInviteUri(url)) {
-        event.preventDefault?.();
-      }
-    };
     app.on('second-instance', onSecondInstance);
     app.on('open-url', onOpenUrl);
 
@@ -2312,6 +2466,8 @@ export const backend = createBackend<object, StreamSyncConfig>({
     engine?.stop(true);
     engine = null;
     backendContext = null;
+    app.off('second-instance', onSecondInstance);
+    app.off('open-url', onOpenUrl);
     ctx.ipc.removeHandler(IPC.getStatus);
     ctx.ipc.removeHandler(IPC.getDebugInfo);
     ctx.ipc.removeHandler(IPC.snapToHost);

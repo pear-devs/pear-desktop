@@ -8,6 +8,7 @@ import {
   isValidDirectoryTag,
   normalizeRoomId,
   validRoomId,
+  validateRelayOrigin,
   type DirectoryTag,
   type PublishReason,
 } from './protocol';
@@ -250,7 +251,14 @@ export function buildInviteLink(room: string, relay: string): string {
   if (!normalizedRoom) return '';
   const params = new URLSearchParams();
   params.set('room', normalizedRoom);
-  if (relay.trim().length > 0) params.set('relay', relay.trim());
+  if (relay.trim().length > 0) {
+    // Only embed a well-formed relay; an invalid one would make every invite
+    // dead, so refuse to build the link instead. Omitted relay keeps the
+    // join page's community-relay fallback.
+    const normalizedRelay = validateRelayOrigin(relay.trim());
+    if (!normalizedRelay) return '';
+    params.set('relay', normalizedRelay);
+  }
   return `https://marijuanjii.github.io/streamsync/?${params.toString()}`;
 }
 

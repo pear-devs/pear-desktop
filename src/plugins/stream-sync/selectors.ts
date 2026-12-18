@@ -7,8 +7,12 @@
  */
 
 export const SELECTORS = {
-  /** YouTube Music's main playback element. */
-  video: 'video.html5-main-video, ytmusic-player video, video',
+  /**
+   * YouTube Music's main playback element, in priority order. Queried as
+   * separate selectors (see getVideoElement) because a comma-joined list
+   * returns the first document-order match, ignoring priority.
+   */
+  video: ['video.html5-main-video', 'ytmusic-player video', 'video'],
   player: 'ytmusic-player',
   playerBar: 'ytmusic-player-bar',
   title:
@@ -27,7 +31,11 @@ function clamp(value: number, min: number, max: number): number {
 
 export function getVideoElement(): HTMLVideoElement | null {
   if (typeof document === 'undefined') return null;
-  return document.querySelector<HTMLVideoElement>(SELECTORS.video);
+  for (const selector of SELECTORS.video) {
+    const el = document.querySelector<HTMLVideoElement>(selector);
+    if (el) return el;
+  }
+  return null;
 }
 
 export function getPlayerElement(): HTMLElement | null {
