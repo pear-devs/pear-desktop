@@ -1,260 +1,114 @@
-/*
- * Source: https://addons.mozilla.org/en-US/firefox/addon/adblock-for-youtube/
- * https://robwu.nl/crxviewer/?crx=https%3A%2F%2Faddons.mozilla.org%2Fen-US%2Ffirefox%2Faddon%2Fadblock-for-youtube%2F
- *
- * Parts of this code is derived from set-constant.js:
- * https://github.com/gorhill/uBlock/blob/5de0ce975753b7565759ac40983d31978d1f84ca/assets/resources/scriptlets.js#L704
- */
+import type { WebFrame } from 'electron';
 
-import type { ContextBridge } from 'electron';
+const mainWorldPrunerScript = `(() => {
+  if (window.__dntPrunerLoaded) return;
+  window.__dntPrunerLoaded = true;
 
-interface PrunableResponse {
-  playerAds?: unknown;
-  adPlacements?: unknown;
-  adSlots?: unknown;
-  playerResponse?: PrunableResponse;
-  ytInitialPlayerResponse?: PrunableResponse;
-  [key: string]: unknown;
-}
+  const AD_KEYS = new Set([
+    'adPlacements',
+    'playerAds',
+    'adSlots',
+    'adBreakHeartbeatParams',
+  ]);
 
-type PropertyOwner = Record<string, unknown>;
+  const prune = (obj, depth = 0, seen = new WeakSet()) => {
+    if (!obj || typeof obj !== 'object' || depth > 5) return obj;
+    if (seen.has(obj)) return obj;
+    if (obj instanceof Node || obj === window || obj === document) return obj;
+    seen.add(obj);
 
-interface TrapHandler {
-  v: unknown;
-  init(value: unknown): boolean;
-  getter(): unknown;
-  setter(value: unknown): void;
-}
+    if (Array.isArray(obj)) {
+      for (let i = 0; i < obj.length; i++) {
+        prune(obj[i], depth + 1, seen);
+      }
+      return obj;
+    }
+
+    for (const key of AD_KEYS) {
+      if (key in obj) {
+        try {
+          delete obj[key];
+        } catch {
+          obj[key] = undefined;
+        }
+      }
+    }
+
+    if (obj.playerResponse && typeof obj.playerResponse === 'object') {
+      prune(obj.playerResponse, depth + 1, seen);
+    }
+    if (
+      obj.ytInitialPlayerResponse &&
+      typeof obj.ytInitialPlayerResponse === 'object'
+    ) {
+      prune(obj.ytInitialPlayerResponse, depth + 1, seen);
+    }
+
+    return obj;
+  };
+
+  let initialPlayerResponse = prune(window.ytInitialPlayerResponse);
+  try {
+    Object.defineProperty(window, 'ytInitialPlayerResponse', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        return initialPlayerResponse;
+      },
+      set(value) {
+        initialPlayerResponse = prune(value);
+      },
+    });
+  } catch {
+    // Ignore if ytInitialPlayerResponse was already locked non-configurable
+  }
+
+  const origJsonParse = JSON.parse;
+  JSON.parse = function (text, reviver) {
+    return prune(origJsonParse.call(this, text, reviver));
+  };
+
+  const origResponseJson = Response.prototype.json;
+  Response.prototype.json = function () {
+    return origResponseJson.call(this).then((data) => prune(data));
+  };
+
+  try {
+    const xhrDesc = Object.getOwnPropertyDescriptor(
+      XMLHttpRequest.prototype,
+      'response',
+    );
+    if (xhrDesc && xhrDesc.get) {
+      const prunedXhr = new WeakMap();
+      Object.defineProperty(XMLHttpRequest.prototype, 'response', {
+        configurable: true,
+        enumerable: xhrDesc.enumerable,
+        get() {
+          const value = xhrDesc.get.call(this);
+          if (value && typeof value === 'object') {
+            if (prunedXhr.has(this)) return prunedXhr.get(this);
+            const pruned = prune(value);
+            prunedXhr.set(this, pruned);
+            return pruned;
+          }
+          return value;
+        },
+      });
+    }
+  } catch {
+    // Ignore if XHR response descriptor cannot be wrapped
+  }
+})(); 0`;
 
 let injected = false;
 
 export const isInjected = (): boolean => injected;
 
-export const inject = (contextBridge: ContextBridge): void => {
+export const inject = async (webFrame: WebFrame): Promise<void> => {
   injected = true;
-  {
-    const pruner = (o: PrunableResponse): PrunableResponse => {
-      delete o.playerAds;
-      delete o.adPlacements;
-      delete o.adSlots;
-      if (o.playerResponse) {
-        delete o.playerResponse.playerAds;
-        delete o.playerResponse.adPlacements;
-        delete o.playerResponse.adSlots;
-      }
-      if (o.ytInitialPlayerResponse) {
-        delete o.ytInitialPlayerResponse.playerAds;
-        delete o.ytInitialPlayerResponse.adPlacements;
-        delete o.ytInitialPlayerResponse.adSlots;
-      }
-
-      return o;
-    };
-
-    contextBridge.exposeInMainWorld('_pruner', pruner);
-  }
-
-  const chains = [
-    {
-      chain: 'playerResponse.adPlacements',
-      cValue: 'undefined',
-    },
-    {
-      chain: 'ytInitialPlayerResponse.playerAds',
-      cValue: 'undefined',
-    },
-    {
-      chain: 'ytInitialPlayerResponse.adPlacements',
-      cValue: 'undefined',
-    },
-    {
-      chain: 'ytInitialPlayerResponse.adSlots',
-      cValue: 'undefined',
-    },
-  ];
-
-  chains.forEach(({ chain, cValue: rawValue }) => {
-    const thisScript = document.currentScript;
-    let cValue: unknown;
-    switch (rawValue) {
-      case 'null': {
-        cValue = null;
-        break;
-      }
-
-      case "''": {
-        cValue = '';
-        break;
-      }
-
-      case 'true': {
-        cValue = true;
-        break;
-      }
-
-      case 'false': {
-        cValue = false;
-        break;
-      }
-
-      case 'undefined': {
-        cValue = undefined;
-        break;
-      }
-
-      case 'noopFunc': {
-        cValue = () => {};
-
-        break;
-      }
-
-      case 'trueFunc': {
-        cValue = () => true;
-
-        break;
-      }
-
-      case 'falseFunc': {
-        cValue = () => false;
-
-        break;
-      }
-
-      default: {
-        if (/^\d+$/.test(rawValue)) {
-          const numericValue = Number.parseFloat(rawValue);
-          if (Number.isNaN(numericValue)) {
-            return;
-          }
-
-          if (Math.abs(numericValue) > 0x7f_ff) {
-            return;
-          }
-
-          cValue = numericValue;
-        } else {
-          return;
-        }
-      }
-    }
-
-    let aborted = false;
-    const mustAbort = (v: unknown): boolean => {
-      if (aborted) {
-        return true;
-      }
-
-      aborted =
-        v !== undefined &&
-        v !== null &&
-        cValue !== undefined &&
-        cValue !== null &&
-        typeof v !== typeof cValue;
-      return aborted;
-    };
-
-    const trapProp = (
-      owner: PropertyOwner,
-      prop: string,
-      configurable: boolean,
-      handler: TrapHandler,
-    ) => {
-      if (!handler.init(owner[prop])) {
-        return;
-      }
-
-      const odesc = Object.getOwnPropertyDescriptor(owner, prop);
-      let previousGetter: (() => unknown) | undefined;
-      let previousSetter: ((value: unknown) => void) | undefined;
-      if (odesc instanceof Object) {
-        if (odesc.configurable === false) {
-          return;
-        }
-
-        if (odesc.get instanceof Function) {
-          // oxlint-disable-next-line typescript/unbound-method
-          previousGetter = odesc.get;
-        }
-
-        if (odesc.set instanceof Function) {
-          // oxlint-disable-next-line typescript/unbound-method
-          previousSetter = odesc.set;
-        }
-      }
-
-      Object.defineProperty(owner, prop, {
-        configurable,
-        get() {
-          if (previousGetter !== undefined) {
-            previousGetter();
-          }
-
-          return handler.getter();
-        },
-        set(a: unknown) {
-          if (previousSetter !== undefined) {
-            previousSetter(a);
-          }
-
-          handler.setter(a);
-        },
-      });
-    };
-
-    const trapChain = (owner: PropertyOwner, chain: string) => {
-      const pos = chain.indexOf('.');
-      if (pos === -1) {
-        trapProp(owner, chain, false, {
-          v: undefined,
-          getter() {
-            return document.currentScript === thisScript ? this.v : cValue;
-          },
-          setter(a) {
-            if (!mustAbort(a)) {
-              return;
-            }
-
-            cValue = a;
-          },
-          init(v) {
-            if (mustAbort(v)) {
-              return false;
-            }
-
-            this.v = v;
-            return true;
-          },
-        });
-        return;
-      }
-
-      const prop = chain.slice(0, pos);
-      const v = owner[prop];
-
-      const remainingChain = chain.slice(pos + 1);
-      if (v instanceof Object || (typeof v === 'object' && v !== null)) {
-        trapChain(v as PropertyOwner, remainingChain);
-        return;
-      }
-
-      trapProp(owner, prop, true, {
-        v: undefined,
-        getter() {
-          return this.v;
-        },
-        setter(a) {
-          this.v = a;
-          if (a instanceof Object) {
-            trapChain(a as PropertyOwner, remainingChain);
-          }
-        },
-        init(v) {
-          this.v = v;
-          return true;
-        },
-      });
-    };
-
-    trapChain(window as unknown as PropertyOwner, chain);
-  });
+  await webFrame.executeJavaScriptInIsolatedWorld(
+    0,
+    [{ code: mainWorldPrunerScript }],
+    true,
+  );
 };
