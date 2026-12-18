@@ -16,6 +16,8 @@ export const onMainLoad = async ({
   let originalSize: number[];
   let originalFullScreen: boolean;
   let originalMaximized: boolean;
+  // true while this plugin moves/resizes the window itself
+  let isSettingBounds = false;
 
   const pipPosition = () =>
     (config.savePosition && config['pip-position']) || [10, 10];
@@ -78,8 +80,10 @@ export const onMainLoad = async ({
 
     const [x, y] = isInPiP ? pipPosition() : originalPosition;
     const [w, h] = isInPiP ? pipSize() : originalSize;
+    isSettingBounds = true;
     window.setPosition(x, y);
     window.setSize(w, h);
+    isSettingBounds = false;
 
     window.setWindowButtonVisibility?.(!isInPiP);
   };
@@ -104,15 +108,21 @@ export const onMainLoad = async ({
     togglePiP();
   });
 
+  // Save only what the user does while the app window itself is the mini
+  // player. `isInPiP` is the live state of this run: `config.isInPiP` was read
+  // once at startup (stale after a crash while in PiP) and `useNativePiP` only
+  // decides how videos are shown, the window still shrinks for songs without a
+  // video. Bounds set by this plugin are skipped: the size reported back is
+  // rounded at fractional scaling, so saving it grew the window on every open.
   window.on('move', () => {
-    if (config.isInPiP && !config.useNativePiP) {
+    if (isInPiP && !isSettingBounds) {
       const [x, y] = window.getPosition();
       setConfig({ 'pip-position': [x, y] });
     }
   });
 
   window.on('resize', () => {
-    if (config.isInPiP && !config.useNativePiP) {
+    if (isInPiP && !isSettingBounds) {
       const [width, height] = window.getSize();
       setConfig({ 'pip-size': [width, height] });
     }

@@ -7,7 +7,6 @@ import {
   enhanceWebRequest,
   type BetterSession,
 } from '@jellybrick/electron-better-web-request';
-import { deepmerge } from 'deepmerge-ts';
 import {
   BrowserWindow,
   app,
@@ -30,6 +29,7 @@ import { languageResources } from 'virtual:i18n';
 import { allPlugins, mainPlugins } from 'virtual:plugins';
 
 import * as config from '@/config';
+import { deepmerge } from '@/config/merge';
 import { APPLICATION_NAME, loadI18n, setLanguage, t } from '@/i18n';
 import {
   forceLoadMainPlugin,
