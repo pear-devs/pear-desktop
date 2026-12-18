@@ -57,3 +57,11 @@ Wrangler automatically provisions the SQLite Durable Objects (`RoomDurableObject
 #### 5. Connect StreamSync
 
 Copy your new `*.workers.dev` URL and paste it into **Relay origin** (and **Directory relay**) inside the StreamSync panel. Any invite link you copy will now automatically use your private relay!
+
+## Streamer Setup (OBS & Copyright Safety)
+
+To avoid DMCA claims or VOD muting while streaming:
+
+- **Route Pear Desktop audio out of your OBS stream/VOD track:** Use Application Audio Capture (Windows/Linux PipeWire/PulseAudio) or a virtual audio sink so you hear Pear Desktop locally without sending its audio to Twitch/YouTube.
+- **Enable Stream Mode (`-2.5 s` offset):** Turn on **Stream Mode** in the StreamSync panel so listeners stay synced with your encoded video stream delay.
+- **Share your Room ID or invite link in chat:** Listeners stream audio directly from YouTube Music on their own devices rather than through your broadcast.
