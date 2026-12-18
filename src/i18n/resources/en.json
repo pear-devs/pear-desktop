@@ -922,6 +922,15 @@
         "instrumental": "⚠️ - This is an instrumental song"
       }
     },
+    "system-theme": {
+      "description": "Switches YouTube Music between light and dark with your system appearance",
+      "menu": {
+        "dark": "Always dark",
+        "light": "Always light",
+        "system": "Follow system appearance"
+      },
+      "name": "System Light/Dark Theme"
+    },
     "taskbar-mediacontrol": {
       "description": "Control playback from your Windows taskbar",
       "name": "Taskbar Media Control"

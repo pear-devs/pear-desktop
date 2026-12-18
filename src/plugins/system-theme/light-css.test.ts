@@ -1,0 +1,138 @@
+import { expect, test } from '@playwright/test';
+
+import {
+  collectThemedVariables,
+  lightColor,
+  lightRules,
+  parseColor,
+  type RuleData,
+  scopeSelector,
+  splitSelectors,
+} from './light-css';
+
+test('parses hex, rgb(a) and named colours', () => {
+  expect(parseColor('#fff')).toEqual([255, 255, 255, 1]);
+  expect(parseColor('#03030380')).toEqual([3, 3, 3, 128 / 255]);
+  expect(parseColor('rgba(255, 255, 255, 0.1)')).toEqual([255, 255, 255, 0.1]);
+  expect(parseColor('rgb(0 0 0 / 50%)')).toEqual([0, 0, 0, 0.5]);
+  expect(parseColor('black')).toEqual([0, 0, 0, 1]);
+  expect(parseColor('transparent')).toBeNull();
+});
+
+test('dark surfaces turn light and white text turns dark', () => {
+  expect(lightColor('#030303')).toBe('rgb(253,253,253)');
+  expect(lightColor('#212121')).toBe('rgb(235,235,235)');
+  expect(lightColor('#fff')).toBe('rgb(15,15,15)');
+  expect(lightColor('#aaa')).toBe('rgb(96,96,96)');
+});
+
+test('white veils become black veils, shadows stay', () => {
+  expect(lightColor('rgba(255,255,255,0.1)')).toBe('rgba(0,0,0,0.1)');
+  expect(lightColor('rgba(0,0,0,0.6)')).toBe('rgba(0,0,0,0.6)');
+  // ...unless the veil fades into the page background.
+  expect(lightColor('rgba(0,0,0,0.6)', true)).toBe('rgba(255,255,255,0.9)');
+});
+
+test('brand colours stay, pale accents get darker', () => {
+  expect(lightColor('#f00')).toBe('#f00');
+  expect(lightColor('#3ea6ff')).toBe('rgb(0,115,214)');
+});
+
+const notDark = ':where(:not([pear-dark], [pear-dark] *))';
+
+test('scopes selectors under the light attribute', () => {
+  expect(scopeSelector('html, :root, a.b > c')).toBe(
+    `html[pear-light], html[pear-light], html[pear-light] a.b > c${notDark}`,
+  );
+  expect(scopeSelector('html[dark] x')).toBe('html[pear-light][dark] x');
+  expect(scopeSelector('html5-video')).toBe(
+    `html[pear-light] html5-video${notDark}`,
+  );
+});
+
+test('keeps pseudo-elements at the end of a selector', () => {
+  expect(scopeSelector('a:hover::before')).toBe(
+    `html[pear-light] a:hover${notDark}::before`,
+  );
+  expect(scopeSelector('p:first-line')).toBe(
+    `html[pear-light] p${notDark}:first-line`,
+  );
+});
+
+test('scopes rules to a container when asked', () => {
+  expect(scopeSelector('.a, .b', 'ytmusic-miniplayer')).toBe(
+    `html[pear-light] ytmusic-miniplayer .a${notDark}, ` +
+      `html[pear-light] ytmusic-miniplayer .b${notDark}`,
+  );
+});
+
+test('splits selector lists only at top-level commas', () => {
+  expect(splitSelectors('a, b')).toEqual(['a', 'b']);
+  expect(splitSelectors(':is(.a, .b) x, [t="a,b"], .c\\,d')).toEqual([
+    ':is(.a, .b) x',
+    '[t="a,b"]',
+    '.c\\,d',
+  ]);
+  expect(scopeSelector('a:has(> .x, > .y)')).toBe(
+    `html[pear-light] a:has(> .x, > .y)${notDark}`,
+  );
+});
+
+const style = (
+  selector: string,
+  declarations: [string, string, boolean?][],
+): RuleData => ({
+  kind: 'style',
+  selector,
+  declarations: declarations.map(([p, v, i]) => [p, v, !!i]),
+});
+
+test('places each part of a selector list on its own', () => {
+  const { rules } = lightRules(
+    [
+      style('.foo, .ytSpecButtonShapeNextOverlay.x, .x-thumbnail', [
+        ['color', '#fff'],
+      ]),
+    ],
+    new Set(),
+  );
+  expect(rules).toEqual([
+    `html[pear-light] .foo${notDark}{color:rgb(15,15,15)}`,
+    `html[pear-light] ytmusic-miniplayer .ytSpecButtonShapeNextOverlay.x${notDark}{color:rgb(15,15,15)}`,
+  ]);
+});
+
+test('leaves variables the page themes itself alone', () => {
+  const sheet = [
+    style('html[dark]', [['--yt-text', '#fff']]),
+    style('[light], html', [
+      ['--yt-text', '#030303'],
+      ['--ytmusic-bg', '#030303'],
+    ]),
+  ];
+  const themed = new Set<string>();
+  collectThemedVariables(sheet, themed);
+  expect([...themed]).toEqual(['--yt-text']);
+  const { rules, rootVariables } = lightRules(sheet, themed);
+  // No twin for the dark branch or for the themed variable.
+  expect(rules).toEqual([
+    `html[pear-light] [light]${notDark}, html[pear-light]{--ytmusic-bg:rgb(253,253,253)}`,
+  ]);
+  expect(rootVariables).toEqual(['--ytmusic-bg']);
+});
+
+test('keeps @media conditions and !important', () => {
+  const { rules } = lightRules(
+    [
+      {
+        kind: 'media',
+        condition: '(min-width: 600px)',
+        rules: [style('.a', [['background', '#212121', true]])],
+      },
+    ],
+    new Set(),
+  );
+  expect(rules).toEqual([
+    `@media (min-width: 600px){html[pear-light] .a${notDark}{background:rgb(235,235,235) !important}}`,
+  ]);
+});
