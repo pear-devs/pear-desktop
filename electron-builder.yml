@@ -51,6 +51,7 @@ linux:
     - target: flatpak
       arch:
         - x64
+        - arm64
     - target: deb
       arch:
         - x64
