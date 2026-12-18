@@ -460,7 +460,7 @@ export const injectRm3 = () => {
             operations.delete(entryRecord);
             operations.add(entryRecord);
             noTimeCheck = false;
-            // note: because of performance prespective, deletion for availablePools[eKey]'s linked element would not be done here.
+            // note: because of performance perspective, deletion for availablePools[eKey]'s linked element would not be done here.
             // entryRecord[4] is not required to be updated here.
           }
         }
@@ -487,7 +487,7 @@ export const injectRm3 = () => {
             operations.delete(entryRecord);
             operations.add(entryRecord);
             noTimeCheck = false;
-            // note: because of performance prespective, deletion for availablePools[eKey]'s linked element would not be done here.
+            // note: because of performance perspective, deletion for availablePools[eKey]'s linked element would not be done here.
             // entryRecord[4] is not required to be updated here.
           }
         }
