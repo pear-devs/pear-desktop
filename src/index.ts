@@ -52,6 +52,8 @@ import { setUpTray } from '@/tray';
 import { LoggerPrefix } from '@/utils';
 import { isTesting } from '@/utils/testing';
 
+import packageJson from '../package.json';
+
 import type { PluginConfig } from '@/types/plugins';
 
 // Catch errors and log them
@@ -117,6 +119,10 @@ let disableHardwareAcceleration = config.get(
 
 // Linux specific fixes
 if (is.linux()) {
+  process.env['PULSE_PROP_OVERRIDE_application.name'] ??= APPLICATION_NAME;
+  process.env['PULSE_PROP_OVERRIDE_application.icon_name'] ??=
+    process.env.FLATPAK_ID || packageJson.name;
+
   // Stops chromium from launching its own MPRIS service
   if (await config.plugins.isEnabled('shortcuts')) {
     disabledFeatures.push('MediaSessionService');
