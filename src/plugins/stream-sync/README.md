@@ -16,7 +16,7 @@ By default, StreamSync uses a shared community relay (`https://streamsync-relay.
 #### 1. Install Prerequisites
 
 - **Node.js (Required):** Download and install the LTS version from [nodejs.org](https://nodejs.org).
-- **Git (Optional):** Install from [git-scm.com](https://git-scm.com), or click **Code -> Download ZIP** on the [StreamSync repository](https://github.com/MarijuanJii/streamsync) and extract it. The archive extracts to a `streamsync` folder; the relay lives in its `relay/` subdirectory.
+- **Git (Optional):** Install from [git-scm.com](https://git-scm.com), or click **Code -> Download ZIP** on the [StreamSync repository](https://github.com/MarijuanJii/streamsync) and extract it. The archive extracts to a `streamsync-main` folder; the relay lives in its `relay/` subdirectory.
 
 #### 2. Create a Free Cloudflare Account
 
@@ -24,8 +24,8 @@ By default, StreamSync uses a shared community relay (`https://streamsync-relay.
 
 #### 3. Open Your Terminal in the Relay Folder
 
-- **Windows:** Open the extracted `streamsync` folder, click the address bar at the top, type `powershell`, and press **Enter**.
-- **macOS / Linux:** Open Terminal and `cd` into your downloaded `streamsync` folder.
+- **Windows:** Open the extracted `streamsync-main` folder, click the address bar at the top, type `powershell`, and press **Enter**.
+- **macOS / Linux:** Open Terminal and `cd` into your downloaded `streamsync-main` folder.
 
 Move into the `relay` folder:
 

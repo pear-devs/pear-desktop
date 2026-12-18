@@ -162,9 +162,15 @@ async function fetchWithTimeout(
   controllers: Set<AbortController>,
 ): Promise<Response> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  controllers.add(controller);
   let released = false;
+  // Release on the deadline path too, so an aborted request does not keep its
+  // controller tracked in the set until engine stop.
+  const timer = setTimeout(() => {
+    controller.abort();
+    released = true;
+    controllers.delete(controller);
+  }, timeoutMs);
+  controllers.add(controller);
   const release = (): void => {
     if (released) return;
     released = true;
@@ -1063,6 +1069,9 @@ class SyncEngine {
           `Room claim failed: HTTP ${res.status}${await readResponseError(res)}`,
         );
       }
+      // Drain the unread body so fetchWithTimeout releases its controller
+      // instead of retaining it until engine stop.
+      await res.text().catch(() => undefined);
 
       this.beginHostSession(epoch);
 
@@ -1258,8 +1267,14 @@ class SyncEngine {
       this.hostCooldownTimer = null;
       this.hostPublishBlockedUntil = 0;
       if (epoch !== this.epoch || !this.running || !this.claimed) return;
-      // One trailing publish so only the newest state is sent.
-      this.enqueueHostPublish('state');
+      // One trailing publish so only the newest state is sent. Fetch a fresh
+      // snapshot rather than reusing a possibly stale cached one, and skip
+      // the publish entirely when no fresh snapshot is available.
+      (async () => {
+        const fresh = await this.requestSnapshot(SNAPSHOT_TIMEOUT_MS);
+        if (epoch !== this.epoch || !this.running || !this.claimed) return;
+        if (fresh !== null) this.enqueueHostPublish('state', fresh);
+      })().catch(() => {});
     }, waitMs);
   }
 
@@ -1313,6 +1328,9 @@ class SyncEngine {
         10_000,
         this.controllers,
       );
+      // Drain the unread body so fetchWithTimeout releases its controller
+      // instead of retaining it until engine stop.
+      await res.text().catch(() => undefined);
       if (epoch !== this.epoch) return;
       if (res.ok) {
         this.directoryListed = shouldList;
@@ -1784,6 +1802,7 @@ class SyncEngine {
         this.emitStatus();
         if (
           this.lastPacket &&
+          this.lastPacket.status === 'live' &&
           this.lastPacket.is_playing === true &&
           !this.manualPause
         ) {
@@ -2048,24 +2067,29 @@ class SyncEngine {
           epoch,
         );
       } else if (this.forceSnapOnce && snap?.videoId === packet.video_id) {
-        // Snap back while both sides are paused: seek to the host position
-        // without resuming playback.
+        // Snap back to the host position. The host is paused here, so pause
+        // local playback too when it is still running; seek-only when both
+        // sides are already paused.
         this.forceSnapOnce = false;
-        await this.dispatchRemote(
-          [{ type: 'seek', seconds: Math.max(0, packet.pos) }],
-          epoch,
-        );
+        const actions: RemoteAction[] = [
+          { type: 'seek', seconds: Math.max(0, packet.pos) },
+        ];
+        if (snap?.paused !== true) actions.push({ type: 'pause' });
+        await this.dispatchRemote(actions, epoch);
       } else if (
         !this.manualPause &&
         packet.video_id !== null &&
         snap?.videoId === packet.video_id &&
         Math.abs(snap.currentTime - packet.pos) > DRIFT_IGNORE_S
       ) {
-        // Host seeked while paused: follow the new position without resuming.
-        await this.dispatchRemote(
-          [{ type: 'seek', seconds: Math.max(0, packet.pos) }],
-          epoch,
-        );
+        // Host seeked while paused: follow the new position. The host is
+        // paused here, so pause local playback too when it is still running;
+        // seek-only when both sides are already paused.
+        const actions: RemoteAction[] = [
+          { type: 'seek', seconds: Math.max(0, packet.pos) },
+        ];
+        if (snap?.paused !== true) actions.push({ type: 'pause' });
+        await this.dispatchRemote(actions, epoch);
       } else if (!this.manualPause && snap?.paused !== true) {
         await this.dispatchRemote([{ type: 'pause' }], epoch);
       }

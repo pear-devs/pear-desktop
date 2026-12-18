@@ -60,6 +60,9 @@ let playerApi: MusicPlayer | null = null;
 let config: StreamSyncConfig = normalizeConfig(defaultConfig);
 let status: EngineStatus | null = null;
 let applyingRemote = false;
+// Monotonic dispatch id. Incremented by teardown and by a genuine local
+// pause so an in-flight remote dispatch can cancel its remaining actions.
+let remoteDispatchId = 0;
 let remoteGuardUntil = 0;
 let remoteReleaseTimer: ReturnType<typeof setTimeout> | null = null;
 let activeEchoTypes: Set<PlayerEventType> = new Set();
@@ -247,6 +250,11 @@ function emitPlayerEvent(requestedType: PlayerEventType): void {
     // but a genuine play/pause toggle by the user must not be lost: queue it
     // and flush once the suppression window closes.
     if ((type === 'play' || type === 'pause') && !activeEchoTypes.has(type)) {
+      if (type === 'pause') {
+        // A genuine local pause overrides any in-flight remote play: cancel
+        // the dispatch so it cannot resume playback afterwards.
+        remoteDispatchId += 1;
+      }
       queueManualToggle();
     }
     return;
@@ -344,7 +352,10 @@ function sanitizeRemoteActions(raw: unknown): RemoteAction[] {
   return actions;
 }
 
-async function executeRemoteAction(action: RemoteAction): Promise<void> {
+async function executeRemoteAction(
+  action: RemoteAction,
+  dispatchId: number,
+): Promise<void> {
   if (action.type === 'load') {
     const watchHref = `/watch?v=${encodeURIComponent(action.videoId)}`;
     const ytApp = document.querySelector('ytmusic-app');
@@ -382,7 +393,14 @@ async function executeRemoteAction(action: RemoteAction): Promise<void> {
   }
   if (action.type === 'play') {
     const ok = await playVideo();
-    if (!ok) playerApi?.playVideo?.();
+    // A local pause or teardown during the await cancels this dispatch; do
+    // not resume playback through the player API fallback.
+    if (!ok && dispatchId === remoteDispatchId) playerApi?.playVideo?.();
+    // Suppress a local 'play' echo only when playback actually started, so
+    // a failed remote play cannot swallow a genuine local play event.
+    if (dispatchId === remoteDispatchId && (ok || !isPaused())) {
+      activeEchoTypes.add('play');
+    }
     return;
   }
   if (action.type === 'pause') {
@@ -395,26 +413,35 @@ async function handleApplyRemote(rawPayload: unknown): Promise<void> {
   const requestId = rawPayload.requestId;
   if (typeof requestId !== 'string') return;
   const actions = sanitizeRemoteActions(rawPayload.actions);
+  const dispatchId = ++remoteDispatchId;
   applyingRemote = true;
   remoteGuardUntil = Math.max(remoteGuardUntil, Date.now() + 250);
   activeEchoTypes = echoTypesForActions(actions);
   if (remoteReleaseTimer) clearTimeout(remoteReleaseTimer);
   try {
     for (const action of actions) {
-      await executeRemoteAction(action);
+      // A teardown or a genuine local pause cancels the remaining actions.
+      if (dispatchId !== remoteDispatchId) break;
+      await executeRemoteAction(action, dispatchId);
     }
   } finally {
     if (remoteReleaseTimer) clearTimeout(remoteReleaseTimer);
-    remoteGuardUntil = Math.max(remoteGuardUntil, Date.now() + 250);
-    remoteReleaseTimer = setTimeout(() => {
-      remoteReleaseTimer = null;
+    if (!ctx) {
+      // Teardown won the race; stopRenderer already reset the suppression
+      // state, so do not resurrect timers or report back.
       applyingRemote = false;
-      remoteGuardUntil = Date.now() + 150;
-    }, 200);
-    try {
-      ctx.ipc.send(IPC.remoteApplied, requestId);
-    } catch {
-      // Ignore shutdown races.
+    } else {
+      remoteGuardUntil = Math.max(remoteGuardUntil, Date.now() + 250);
+      remoteReleaseTimer = setTimeout(() => {
+        remoteReleaseTimer = null;
+        applyingRemote = false;
+        remoteGuardUntil = Date.now() + 150;
+      }, 200);
+      try {
+        ctx.ipc.send(IPC.remoteApplied, requestId);
+      } catch {
+        // Ignore shutdown races.
+      }
     }
   }
 }
@@ -426,7 +453,10 @@ function echoTypesForActions(actions: RemoteAction[]): Set<PlayerEventType> {
     if (action.type === 'load') {
       types.add('state');
       types.add('track_change');
-    } else {
+    } else if (action.type !== 'play') {
+      // 'play' is registered only once playback actually starts (see
+      // executeRemoteAction), so a failed remote play cannot suppress a
+      // genuine local play event.
       types.add(action.type);
     }
   }
@@ -546,11 +576,12 @@ function updateConfig(patch: Partial<Omit<StreamSyncConfig, 'enabled'>>): void {
   syncConfigUI();
   // The directory is fetched per origin; reload (or clear) when the effective
   // origin changes so the list never shows rooms from a stale relay. Also
-  // load on an off→active transition when nothing was fetched at startup.
+  // load on an off→active transition (Off-mode startup stays free of network
+  // requests) or whenever an active mode has no directory loaded yet.
   const nextOrigin = activeDirectoryOrigin();
   if (
     nextOrigin !== previousOrigin ||
-    (!wasOff && config.mode !== 'off' && directory === null)
+    (config.mode !== 'off' && (wasOff || directory === null))
   ) {
     loadDirectory().catch(() => {});
   }
@@ -1629,6 +1660,9 @@ function stopRenderer(context: RendererContext<StreamSyncConfig>): void {
   apiListenersAttached = false;
   pendingLoad = null;
   applyingRemote = false;
+  // Invalidate any in-flight remote dispatch so its remaining actions are
+  // skipped instead of running against a torn-down renderer.
+  remoteDispatchId += 1;
   remoteGuardUntil = 0;
   activeEchoTypes.clear();
   pendingManualToggle = false;
@@ -1638,6 +1672,9 @@ function stopRenderer(context: RendererContext<StreamSyncConfig>): void {
     manualFlushTimer = null;
   }
   status = null;
+  // Invalidate in-flight directory responses so a reply from an earlier
+  // session cannot populate state after a restart.
+  directoryRequestId += 1;
   directory = null;
   directoryOrigin = '';
   directoryLoading = false;
@@ -1650,11 +1687,15 @@ function stopRenderer(context: RendererContext<StreamSyncConfig>): void {
 
 function onConfigChange(newConfig: StreamSyncConfig): void {
   const previousOrigin = activeDirectoryOrigin();
+  const wasOff = config.mode === 'off';
   config = normalizeConfig(newConfig);
   syncConfigUI();
   renderStatus();
   const nextOrigin = activeDirectoryOrigin();
-  if (nextOrigin && nextOrigin !== previousOrigin) {
+  if (
+    (nextOrigin && nextOrigin !== previousOrigin) ||
+    (config.mode !== 'off' && (wasOff || directory === null) && nextOrigin)
+  ) {
     loadDirectory().catch(() => {});
   } else if (!nextOrigin && directory !== null) {
     directory = null;
