@@ -40,6 +40,7 @@ import {
 import { refreshMenu, setApplicationMenu } from '@/menu';
 import musicPlayerCss from '@/music-player.css?inline';
 import { defaultAuthProxyConfig } from '@/plugins/auth-proxy-adapter/config';
+import { bufferEarlyInviteUrl } from '@/plugins/stream-sync/invite-buffer';
 import { fileExists, injectCSS, injectCSSAsFile } from '@/plugins/utils/main';
 import { restart, setupAppControls } from '@/providers/app-controls';
 import {
@@ -401,12 +402,17 @@ async function createMainWindow() {
 
     const scaledX = windowX;
     const scaledY = windowY;
+    // Hoist the halves so the offscreen test below never mixes '+' and '/' in
+    // one expression: oxfmt strips clarifying parentheses around divisions,
+    // which @stylistic/no-mixed-operators then rejects.
+    const halfScaledWidth = scaledWidth / 2;
+    const halfScaledHeight = scaledHeight / 2;
 
     if (
-      scaledX + (scaledWidth / 2) < display.bounds.x - 8 || // Left
-      scaledX + (scaledWidth / 2) > display.bounds.x + display.bounds.width || // Right
+      scaledX + halfScaledWidth < display.bounds.x - 8 || // Left
+      scaledX + halfScaledWidth > display.bounds.x + display.bounds.width || // Right
       scaledY < display.bounds.y - 8 || // Top
-      scaledY + (scaledHeight / 2) > display.bounds.y + display.bounds.height // Bottom
+      scaledY + halfScaledHeight > display.bounds.y + display.bounds.height // Bottom
     ) {
       // Window is offscreen
       if (is.dev()) {
@@ -643,6 +649,14 @@ app.on('activate', async () => {
 const getDefaultLocale = async (locale: string) =>
   Object.keys(await languageResources()).includes(locale) ? locale : null;
 
+// On macOS a cold launch via a custom scheme delivers the URL through
+// 'open-url' before the app is ready and before plugin backends register
+// their own listener. Buffer invite URLs here so StreamSync can replay them
+// when it starts; its registration drains this buffer.
+app.on('open-url', (_event, url) => {
+  bufferEarlyInviteUrl(url);
+});
+
 app.whenReady().then(async () => {
   if (!config.get('options.language')) {
     const locale = await getDefaultLocale(app.getLocale());
@@ -773,6 +787,17 @@ app.whenReady().then(async () => {
   setupProtocolHandler(mainWindow);
 
   app.on('second-instance', (_, commandLine) => {
+    const pearArgv = commandLine.find((arg) =>
+      arg.toLowerCase().startsWith('pear://'),
+    );
+    if (pearArgv) {
+      if (mainWindow) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        if (!mainWindow.isVisible()) mainWindow.show();
+        mainWindow.focus();
+      }
+      return;
+    }
     const uri = `${APP_PROTOCOL}://`;
     const protocolArgv = commandLine.find((arg) => arg.startsWith(uri));
     if (protocolArgv) {
