@@ -21,6 +21,8 @@ export type QueueAPI = {
   };
   continuation?: string;
   autoPlaying?: boolean;
+  /** Toggles shuffle; the player's shuffle button calls it. */
+  shuffle: () => unknown;
 };
 
 export type AddToToastAction = {
