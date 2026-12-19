@@ -95,10 +95,9 @@ ytmusic-browse-response ytmusic-responsive-list-item-renderer {
   will-change: transform;
 }
 
-/* Keep the scrollbar stable while Chromium skips offscreen tracks. */
+/* YouTube Music sets an explicit height on each row, even when skipped. */
 ytmusic-playlist-shelf-renderer ytmusic-responsive-list-item-renderer {
   content-visibility: auto;
-  contain-intrinsic-block-size: auto var(--ytmusic-list-item-height, 68px);
 }
 
 /* The inner scroller clips YouTube Music's preload area. Extend the automatic
