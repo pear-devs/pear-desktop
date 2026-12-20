@@ -39,6 +39,4 @@ export type AppAPI = {
   playerApi: MusicPlayer;
 
   handleAddToToastAction(action: AddToToastAction): void;
-
-  // TODO: Add more
 };
