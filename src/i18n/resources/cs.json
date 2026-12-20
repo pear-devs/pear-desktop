@@ -501,7 +501,8 @@
       "description": "Ve výchozím nastavení blokovat veškeré sledování",
       "menu": {
         "blocker": "Blokátor"
-      }
+      },
+      "name": "Zamezit sledování"
     },
     "downloader": {
       "backend": {
@@ -849,6 +850,7 @@
               "tooltip": "Zakázat převod čínských znaků"
             },
             "simplified-to-traditional": {
+              "label": "Zjednodušené na tradiční",
               "tooltip": "Převést zjednodušenou čínštinu na tradiční čínštinu"
             },
             "traditional-to-simplified": {
