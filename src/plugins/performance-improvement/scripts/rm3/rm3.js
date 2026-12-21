@@ -530,6 +530,11 @@ export const injectRm3 = () => {
 
       const componentTag = typeof a === 'string' ? a : (a || 0).component || '';
 
+      // Reused service items still display "Play next" but no longer handle taps.
+      if (componentTag === 'ytmusic-menu-service-item-renderer') {
+        return this.createComponent9512_(a, b, c, onCreateComponentError);
+      }
+
       const eKey =
         creatorTag && componentTag ? `${creatorTag}.${componentTag}` : '*'; // '*' for play-safe
       const availablePool = availablePools.get(eKey);
