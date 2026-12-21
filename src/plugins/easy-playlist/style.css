@@ -1,0 +1,42 @@
+.easy-playlist-button {
+  display: inline-flex;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ytmusic-player-queue-item-text-color, currentColor);
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.easy-playlist-player-bar-button {
+  margin: 0 8px;
+  opacity: 1;
+}
+
+.easy-playlist-button:hover,
+.easy-playlist-player-bar-button:hover,
+.easy-playlist-button:focus-visible {
+  background: var(
+    --ytmusic-player-queue-item-hover-background-color,
+    rgba(255, 255, 255, 0.1)
+  );
+  opacity: 1;
+}
+
+.easy-playlist-button svg {
+  width: 18px;
+  height: 18px;
+  fill: currentColor;
+}
+
+.easy-playlist-player-bar-button svg {
+  width: 18px;
+  height: 18px;
+  fill: currentColor;
+}
