@@ -219,11 +219,10 @@ export const onMainLoad = async ({
     try {
       const [width, height] = win.getSize();
       // emulate jsdom using linkedom
-      const window = new (await import('happy-dom')).Window({
+      const window = (await import('chamdom')).createWindow({
         width,
         height,
         console,
-        settings: { enableIframePageLoading: true },
       });
       const document = window.document;
 
