@@ -13,6 +13,7 @@ import { detect } from 'tinyld';
 import { waitForElement } from '@/utils/wait-for-element';
 
 import { LyricsRenderer, setIsVisible } from './renderer';
+import { transliterate } from './translate';
 
 export const selectors = {
   head: '#tabsContent > .tab-header:nth-of-type(2)',
@@ -178,6 +179,9 @@ const hasBengali = (lines: string[]) =>
 const hasHindi = (lines: string[]) =>
   lines.some((line) => /[\u0900-\u097F]+/.test(line));
 
+const hasOtherNonLatinScript = (line: string) =>
+  /[^\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}]/u.test(line);
+
 export const romanizeJapanese = async (line: string) =>
   (await kuroshiro.get()).convert(line, {
     to: 'romaji',
@@ -259,6 +263,12 @@ export const romanize = async (line: string) => {
   if (hasThai([line])) line = romanizeThai(line);
   if (hasBengali([line])) line = romanizeBengali(line);
   if (hasHindi([line])) line = romanizeHindi(line);
+
+  // Scripts without a local romanizer (Arabic, Persian, Hebrew, Cyrillic,
+  // Greek, ...) are transliterated through Google Translate.
+  if (hasOtherNonLatinScript(line)) {
+    line = await transliterate(line).catch(() => line);
+  }
 
   return line;
 };

@@ -85,6 +85,12 @@
     font-size: calc(var(--lyrics-font-size) * 0.7) !important;
     font-style: italic !important;
   }
+
+  & .text-lyrics > .translation {
+    color: var(--ytmusic-text-secondary) !important;
+    font-size: calc(var(--lyrics-font-size) * 0.6) !important;
+    font-weight: 400 !important;
+  }
 }
 
 .synced-lyrics {
@@ -130,6 +136,12 @@
     color: var(--ytmusic-text-secondary) !important;
     font-size: calc(var(--lyrics-font-size) * 0.7) !important;
     font-style: italic !important;
+  }
+
+  & > .translation {
+    color: var(--ytmusic-text-secondary) !important;
+    font-size: calc(var(--lyrics-font-size) * 0.6) !important;
+    font-weight: 400 !important;
   }
 }
 
@@ -180,6 +192,13 @@
   overflow: hidden;
   width: 100%;
   /* padding-block: 5%; */
+}
+
+.lyrics-translation-status {
+  color: var(--ytmusic-text-secondary);
+  font-size: 1.2rem;
+  text-align: center;
+  margin-top: 0.4em;
 }
 
 .lyrics-picker-content-dots {
