@@ -17,15 +17,15 @@ import {
   PlainLyrics,
 } from './components';
 import { LyricsPicker } from './components/LyricsPicker';
+import { config, setConfig } from './config';
 import { reactiveOwner } from './reactive-root';
 import { currentLyrics } from './store';
 import { selectors } from './utils';
 
-import type { LineLyrics, SyncedLyricsPluginConfig } from '../types';
+import type { LineLyrics } from '../types';
 
+export { config, setConfig };
 export const [isVisible, setIsVisible] = createSignal<boolean>(false);
-export const [config, setConfig] =
-  createSignal<SyncedLyricsPluginConfig | null>(null);
 
 runWithOwner(reactiveOwner, () => {
   createEffect(() => {
@@ -210,7 +210,7 @@ export const LyricsRenderer = () => {
         return [{ kind: 'Error', error: error! }];
       }
 
-      if (data?.lines) {
+      if (data?.lines?.length) {
         return data.lines.map((line) => ({
           kind: 'SyncedLine' as const,
           line,
@@ -236,12 +236,13 @@ export const LyricsRenderer = () => {
     const time = currentTime();
     const data = currentLyrics()?.data;
 
-    if (!data || !data.lines) return setStatuses([]);
+    if (!data || !data.lines?.length) return setStatuses([]);
 
     const previous = untrack(statuses);
     const current = data.lines.map((line) => {
-      if (line.timeInMs >= time) return 'upcoming';
-      if (time - line.timeInMs >= line.duration) return 'previous';
+      const duration = line.duration ?? Infinity;
+      if (line.timeInMs > time) return 'upcoming';
+      if (time - line.timeInMs >= duration) return 'previous';
       return 'current';
     });
 
@@ -264,7 +265,7 @@ export const LyricsRenderer = () => {
     const idx = currentIndex();
     const maxIdx = untrack(statuses).length - 1;
 
-    if (!scroller() || !current.data?.lines) return;
+    if (!scroller() || !current?.data?.lines?.length) return;
 
     // hacky way to make the "current" line scroll to the center of the screen
     const scrollIndex = Math.min(idx + 1, maxIdx);

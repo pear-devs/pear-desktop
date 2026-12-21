@@ -25,16 +25,16 @@ import * as z from 'zod';
 import { LitElementWrapper } from '@/solit';
 
 import {
+  providerLabels,
   type ProviderName,
   ProviderNames,
-  providerNames,
   ProviderNameSchema,
   type ProviderState,
 } from '../../providers';
+import { config } from '../config';
 import { _ytAPI } from '../index';
 import { reactiveOwner } from '../reactive-root';
-import { config } from '../renderer';
-import { currentLyrics, lyricsStore, setLyricsStore } from '../store';
+import { activeProviderNames, lyricsStore, setLyricsStore } from '../store';
 
 import type { PlayerAPIEvents } from '@/types/player-api-events';
 
@@ -43,7 +43,9 @@ const LocalStorageSchema = z.object({
 });
 
 export const providerIdx = runWithOwner(reactiveOwner, () =>
-  createMemo(() => providerNames.indexOf(lyricsStore.provider)),
+  createMemo(() =>
+    Math.max(0, activeProviderNames().indexOf(lyricsStore.provider)),
+  ),
 )!;
 
 const shouldSwitchProvider = (providerData: ProviderState) => {
@@ -51,7 +53,7 @@ const shouldSwitchProvider = (providerData: ProviderState) => {
   if (providerData.state === 'fetching') return true;
   return (
     providerData.state === 'done' &&
-    !providerData.data?.lines &&
+    !providerData.data?.lines?.length &&
     !providerData.data?.lyrics
   );
 };
@@ -65,15 +67,16 @@ const providerBias = (p: ProviderName) =>
   (lyricsStore.lyrics[p].data?.lyrics ? 1 : -1);
 
 const pickBestProvider = () => {
+  const enabled = activeProviderNames();
   const preferred = config()?.preferredProvider;
-  if (preferred) {
+  if (preferred && enabled.includes(preferred)) {
     const data = lyricsStore.lyrics[preferred].data;
-    if (Array.isArray(data?.lines) || data?.lyrics) {
+    if (data?.lines?.length || data?.lyrics) {
       return { provider: preferred, force: true };
     }
   }
 
-  const providers = Array.from(providerNames);
+  const providers = Array.from(enabled);
   providers.sort((a, b) => providerBias(b) - providerBias(a));
 
   return { provider: providers[0], force: false };
@@ -88,6 +91,13 @@ export const LyricsPicker = (props: {
   const [videoId, setVideoId] = createSignal<string | null>(null);
   const [starredProvider, setStarredProvider] =
     createSignal<ProviderName | null>(null);
+
+  createEffect(() => {
+    const enabled = activeProviderNames();
+    if (enabled.length > 0 && !enabled.includes(lyricsStore.provider)) {
+      setLyricsStore('provider', enabled[0]);
+    }
+  });
 
   createEffect(() => {
     const id = videoId();
@@ -105,7 +115,9 @@ export const LyricsPicker = (props: {
 
     const parseResult = LocalStorageSchema.safeParse(JSON.parse(value));
     if (parseResult.success) {
-      setLyricsStore('provider', parseResult.data.provider);
+      if (activeProviderNames().includes(parseResult.data.provider)) {
+        setLyricsStore('provider', parseResult.data.provider);
+      }
       setStarredProvider(parseResult.data.provider);
     } else {
       setStarredProvider(null);
@@ -148,21 +160,27 @@ export const LyricsPicker = (props: {
   }
 
   createEffect(() => {
+    const enabled = activeProviderNames();
+    if (enabled.length === 0) return;
+
     if (!hasManuallySwitchedProvider()) {
       const starred = starredProvider();
-      if (starred !== null) {
+      if (starred !== null && enabled.includes(starred)) {
         setLyricsStore('provider', starred);
         return;
       }
 
-      const allProvidersFailed = providerNames.every((p) =>
+      const allProvidersFailed = enabled.every((p) =>
         shouldSwitchProvider(lyricsStore.lyrics[p]),
       );
       if (allProvidersFailed) return;
 
       const { provider, force } = pickBestProvider();
+      if (!provider) return;
+
       if (
         force ||
+        !enabled.includes(lyricsStore.provider) ||
         providerBias(lyricsStore.provider) < providerBias(provider)
       ) {
         setLyricsStore('provider', provider);
@@ -171,20 +189,24 @@ export const LyricsPicker = (props: {
   });
 
   const next = () => {
+    const enabled = activeProviderNames();
+    if (enabled.length === 0) return;
+
     setHasManuallySwitchedProvider(true);
     setLyricsStore('provider', (prevProvider) => {
-      const idx = providerNames.indexOf(prevProvider);
-      return providerNames[(idx + 1) % providerNames.length];
+      const idx = enabled.indexOf(prevProvider);
+      return enabled[(idx + 1) % enabled.length];
     });
   };
 
   const previous = () => {
+    const enabled = activeProviderNames();
+    if (enabled.length === 0) return;
+
     setHasManuallySwitchedProvider(true);
     setLyricsStore('provider', (prevProvider) => {
-      const idx = providerNames.indexOf(prevProvider);
-      return providerNames[
-        (idx + providerNames.length - 1) % providerNames.length
-      ];
+      const idx = enabled.indexOf(prevProvider);
+      return enabled[(idx + enabled.length - 1) % enabled.length];
     });
   };
 
@@ -205,7 +227,7 @@ export const LyricsPicker = (props: {
 
       <div class="lyrics-picker-content">
         <div class="lyrics-picker-content-label">
-          <Index each={providerNames}>
+          <Index each={activeProviderNames()}>
             {(provider) => (
               <div
                 class="lyrics-picker-item"
@@ -216,10 +238,7 @@ export const LyricsPicker = (props: {
               >
                 <Switch>
                   <Match
-                    when={
-                      // prettier-ignore
-                      currentLyrics().state === 'fetching'
-                    }
+                    when={lyricsStore.lyrics[provider()].state === 'fetching'}
                   >
                     <tp-yt-paper-spinner-lite
                       active
@@ -228,7 +247,9 @@ export const LyricsPicker = (props: {
                       tabindex="-1"
                     />
                   </Match>
-                  <Match when={currentLyrics().state === 'error'}>
+                  <Match
+                    when={lyricsStore.lyrics[provider()].state === 'error'}
+                  >
                     <LitElementWrapper
                       elementClass={IconError}
                       props={{ style: { padding: '5px', scale: '0.8' } }}
@@ -236,9 +257,9 @@ export const LyricsPicker = (props: {
                   </Match>
                   <Match
                     when={
-                      currentLyrics().state === 'done' &&
-                      (currentLyrics().data?.lines ||
-                        currentLyrics().data?.lyrics)
+                      lyricsStore.lyrics[provider()].state === 'done' &&
+                      (lyricsStore.lyrics[provider()].data?.lines?.length ||
+                        lyricsStore.lyrics[provider()].data?.lyrics)
                     }
                   >
                     <LitElementWrapper
@@ -248,9 +269,9 @@ export const LyricsPicker = (props: {
                   </Match>
                   <Match
                     when={
-                      currentLyrics().state === 'done' &&
-                      !currentLyrics().data?.lines &&
-                      !currentLyrics().data?.lyrics
+                      lyricsStore.lyrics[provider()].state === 'done' &&
+                      !lyricsStore.lyrics[provider()].data?.lines?.length &&
+                      !lyricsStore.lyrics[provider()].data?.lyrics
                     }
                   >
                     <LitElementWrapper
@@ -261,7 +282,7 @@ export const LyricsPicker = (props: {
                 </Switch>
                 <yt-formatted-string
                   class="description ytmusic-description-shelf-renderer"
-                  text={{ runs: [{ text: provider() }] }}
+                  text={{ runs: [{ text: providerLabels[provider()] }] }}
                 />
                 <mdui-button-icon onClick={toggleStar} tabindex={-1}>
                   <Show
@@ -279,11 +300,14 @@ export const LyricsPicker = (props: {
         </div>
 
         <ul class="lyrics-picker-content-dots">
-          <For each={providerNames}>
-            {(_, idx) => (
+          <For each={activeProviderNames()}>
+            {(provider, idx) => (
               <li
                 class="lyrics-picker-dot"
-                onClick={() => setLyricsStore('provider', providerNames[idx()])}
+                onClick={() => {
+                  setHasManuallySwitchedProvider(true);
+                  setLyricsStore('provider', provider);
+                }}
                 style={{
                   background: idx() === providerIdx() ? 'white' : 'black',
                 }}

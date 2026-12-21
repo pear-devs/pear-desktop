@@ -1,6 +1,12 @@
 import { t } from '@/i18n';
 
-import { providerNames } from './providers';
+import {
+  defaultEnabledProviders,
+  getEnabledProviders,
+  isProviderEnabled,
+  providerLabels,
+  providerNames,
+} from './providers';
 
 import type { SyncedLyricsPluginConfig } from './types';
 import type { MenuContext } from '@/types/contexts';
@@ -10,6 +16,7 @@ export const menu = async (
   ctx: MenuContext<SyncedLyricsPluginConfig>,
 ): Promise<MenuItemConstructorOptions[]> => {
   const config = await ctx.getConfig();
+  const enabledProviders = getEnabledProviders(config);
 
   return [
     {
@@ -28,10 +35,10 @@ export const menu = async (
             ctx.setConfig({ preferredProvider: undefined });
           },
         },
-        ...providerNames.map(
+        ...enabledProviders.map(
           (provider) =>
             ({
-              label: provider,
+              label: providerLabels[provider],
               type: 'radio',
               checked: config.preferredProvider === provider,
               click() {
@@ -40,6 +47,35 @@ export const menu = async (
             }) as const,
         ),
       ],
+    },
+    {
+      label: t('plugins.synced-lyrics.menu.providers.label'),
+      toolTip: t('plugins.synced-lyrics.menu.providers.tooltip'),
+      type: 'submenu',
+      submenu: providerNames.map((provider) => ({
+        label: providerLabels[provider],
+        type: 'checkbox',
+        checked: isProviderEnabled(provider, config),
+        async click(item) {
+          const currentConfig = await ctx.getConfig();
+          const nextEnabledProviders = {
+            ...defaultEnabledProviders,
+            ...currentConfig.enabledProviders,
+            [provider]: item.checked,
+          };
+
+          const update: Partial<SyncedLyricsPluginConfig> = {
+            enabledProviders: nextEnabledProviders,
+          };
+
+          if (!item.checked && currentConfig.preferredProvider === provider) {
+            update.preferredProvider = undefined;
+          }
+
+          await ctx.setConfig(update);
+          await ctx.refresh();
+        },
+      })),
     },
     {
       label: t('plugins.synced-lyrics.menu.precise-timing.label'),
