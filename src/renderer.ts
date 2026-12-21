@@ -312,6 +312,13 @@ async function onApiLoaded() {
   const video = document.querySelector('video')!;
   const audioContext = new AudioContext();
   const audioSource = audioContext.createMediaElementSource(video);
+  // Early routing hooks must run before the default output and audio plugins
+  // connect. The source/context identities remain the application's own.
+  document.dispatchEvent(
+    new CustomEvent('peard:audio-source-created', {
+      detail: { audioContext, audioSource, mediaElement: video },
+    }),
+  );
   audioSource.connect(audioContext.destination);
 
   for (const [id, plugin] of Object.entries(getAllLoadedRendererPlugins())) {
