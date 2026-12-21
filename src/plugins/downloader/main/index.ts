@@ -1,11 +1,17 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { types } from 'node:util';
 
 import { Mutex } from 'async-mutex';
 import { BotGuardClient, getChallenge } from 'bgutils-js/botguard';
-import { buildURL, getHeaders } from 'bgutils-js/utils';
-import { WebPoMinter } from 'bgutils-js/webpo';
+import {
+  base64ToU8,
+  BgError,
+  buildURL,
+  getHeaders,
+  u8ToBase64,
+} from 'bgutils-js/utils';
 import { app, type BrowserWindow, dialog, ipcMain } from 'electron';
 import is from 'electron-is';
 import filenamify from 'filenamify';
@@ -32,6 +38,7 @@ import {
   type SongInfo,
   SongInfoEvent,
 } from '@/providers/song-info';
+import { LoggerPrefix } from '@/utils';
 
 import {
   cropMaxWidth,
@@ -92,11 +99,12 @@ const generatePoToken = async (
   requestKey: string,
   identifier: string,
   { program, globalName }: IBotguardClientSideBgChallenge,
+  globalObject: Window,
 ) => {
   const botguard = await BotGuardClient.create({
     program,
     globalName,
-    globalObject: globalThis,
+    globalObject,
   });
 
   const webPoSignalOutput: WebPoSignalOutput = [];
@@ -107,29 +115,21 @@ const generatePoToken = async (
     headers: getHeaders(),
     body: JSON.stringify([requestKey, botguardResponse]),
   });
-  const [
-    integrityToken,
-    estimatedTtlSecs,
-    mintRefreshThreshold,
-    websafeFallbackToken,
-  ] = (await integrityTokenResponse.json()) as [
+  const [integrityToken] = (await integrityTokenResponse.json()) as [
     IntegrityTokenData['integrityToken'],
-    IntegrityTokenData['estimatedTtlSecs'],
-    IntegrityTokenData['mintRefreshThreshold'],
-    IntegrityTokenData['websafeFallbackToken'],
   ];
+  if (!integrityToken) throw new BgError('No integrity token provided');
 
-  const webPoMinter = await WebPoMinter.create(
-    {
-      integrityToken,
-      estimatedTtlSecs,
-      mintRefreshThreshold,
-      websafeFallbackToken,
-    },
-    webPoSignalOutput,
-  );
+  const getMinter = webPoSignalOutput[0];
+  if (!getMinter) throw new BgError('PMD:Undefined');
 
-  return webPoMinter.mintAsWebsafeString(identifier);
+  const mint = await getMinter(base64ToU8(integrityToken));
+  if (typeof mint !== 'function') throw new BgError('APF:Failed');
+
+  const token = await mint(new TextEncoder().encode(identifier));
+  if (!types.isUint8Array(token)) throw new BgError('ODM:Invalid');
+
+  return u8ToBase64(token, true);
 };
 
 const isPremium = async () => {
@@ -211,52 +211,37 @@ export const onMainLoad = async ({
   const visitorData = yt.session.context.client.visitorData;
 
   if (visitorData) {
-    const cleanUp = (context: Partial<typeof globalThis>) => {
-      delete context.window;
-      delete context.document;
-    };
-
     try {
       const [width, height] = win.getSize();
-      // emulate jsdom using linkedom
-      const window = (await import('chamdom')).createWindow({
-        width,
-        height,
-        console,
-      });
-      const document = window.document;
+      const { createWindow, closeWindow } = await import('chamdom');
+      const window = createWindow({ width, height, console, isolated: true });
 
-      Object.assign(globalThis, {
-        window,
-        document,
-      });
+      try {
+        const fetchFunction = getNetFetchAsFetch();
 
-      const fetchFunction = getNetFetchAsFetch();
+        const bgChallenge = await getChallenge({ requestKey, fetchFunction });
+        const interpreterJavascript =
+          bgChallenge.interpreterJavascript
+            ?.privateDoNotAccessOrElseSafeScriptWrappedValue;
 
-      const bgChallenge = await getChallenge({ requestKey, fetchFunction });
-      const interpreterJavascript =
-        bgChallenge.interpreterJavascript
-          ?.privateDoNotAccessOrElseSafeScriptWrappedValue;
+        if (!interpreterJavascript) {
+          throw new BgError('No interpreter script provided');
+        }
 
-      if (interpreterJavascript) {
-        // This is a workaround to run the interpreterJavascript code
-        // Maybe there is a better way to do this (e.g. https://github.com/Siubaak/sval ?)
-        // oxlint-disable-next-line typescript/no-implied-eval,typescript/no-unsafe-call
-        new Function(interpreterJavascript)();
+        window.eval(interpreterJavascript);
 
         yt.session.po_token = await generatePoToken(
           fetchFunction,
           requestKey,
           visitorData,
           bgChallenge,
-        ).finally(() => {
-          cleanUp(globalThis);
-        });
-      } else {
-        cleanUp(globalThis);
+          window,
+        );
+      } finally {
+        closeWindow(window);
       }
-    } catch {
-      cleanUp(globalThis);
+    } catch (error) {
+      console.error(LoggerPrefix, 'Failed to generate PoToken:', error);
     }
   }
 
