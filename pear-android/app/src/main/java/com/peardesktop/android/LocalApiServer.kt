@@ -9,6 +9,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
@@ -49,6 +50,7 @@ class LocalApiServer(
         ThreadPoolExecutor.AbortPolicy()
     )
     private val watchdog = Executors.newSingleThreadScheduledExecutor()
+    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
 
     var currentPort: Int = 26538
         private set
@@ -77,9 +79,17 @@ class LocalApiServer(
                     Log.i(TAG, "Pear API server listening on 127.0.0.1:$port")
                     while (running && generation == myGen) {
                         val client = localSocket.accept()
+                        activeSockets.add(client)
                         try {
-                            executor.execute { handleClient(client) }
+                            executor.execute {
+                                try {
+                                    handleClient(client)
+                                } finally {
+                                    activeSockets.remove(client)
+                                }
+                            }
                         } catch (_: RejectedExecutionException) {
+                            activeSockets.remove(client)
                             runCatching { client.close() }
                         }
                     }
@@ -116,13 +126,16 @@ class LocalApiServer(
 
     fun shutdown() {
         stop()
+        for (client in activeSockets) {
+            runCatching { client.close() }
+        }
+        activeSockets.clear()
         watchdog.shutdownNow()
         executor.shutdownNow()
     }
 
     private fun readLineBounded(input: BufferedInputStream): String? {
         val buf = ByteArrayOutputStream()
-        var prev = -1
         while (true) {
             val b = input.read()
             if (b == -1) {
@@ -137,7 +150,6 @@ class LocalApiServer(
                 throw IllegalArgumentException("Header line too long")
             }
             buf.write(b)
-            prev = b
         }
     }
 

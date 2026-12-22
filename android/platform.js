@@ -142,8 +142,9 @@ function syncNativePluginStates(changedId = null) {
     const api = getMergedPluginConfig('api-server');
     const port = Number(api?.port) || 26538;
     const enabled = Boolean(api?.enabled);
-    const token = String(api?.authToken || api?.secret || '');
-    const requireAuth = api?.authorizationStrategy !== 'NONE';
+    const strategy = api?.authStrategy;
+    const requireAuth = strategy !== 'NONE';
+    const token = requireAuth ? String(api?.authToken || api?.secret || '') : '';
     if (bridge.setApiServerWithAuth) {
       bridge.setApiServerWithAuth(enabled, port, token, requireAuth);
     } else {
@@ -184,7 +185,7 @@ function playerResponseToSongInfo(data) {
     videoId: String(details.videoId),
     title: String(details.title || ''),
     artist: String(details.author || ''),
-    album: '',
+    album: details.album ? String(details.album) : '',
     imageSrc,
     songDuration,
     elapsedSeconds,
@@ -252,6 +253,7 @@ function handleSendSideEffects(channel, args) {
   }
   if (channel === 'peard:player-api-loaded') {
     getBridge()?.onPlayerReady?.();
+    emitLocal('peard:setup-time-changed-listener');
     attachVideoMediaBridge();
     syncNativePluginStates();
     return;

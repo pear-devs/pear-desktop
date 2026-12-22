@@ -333,6 +333,12 @@ class MainActivity : Activity() {
                 }
             }
 
+            override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                // Update trusted-caller URL immediately when main-frame navigation starts
+                currentMainFrameUrl = url ?: ""
+            }
+
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
                 currentMainFrameUrl = url ?: ""
