@@ -14,6 +14,15 @@ export const createHostPopup = (props: HostPopupProps) => {
   const status = createStatus();
   status.setStatus('host');
 
+  const hostId = document.createElement('input');
+  hostId.readOnly = true;
+  hostId.hidden = true;
+  hostId.setAttribute(
+    'aria-label',
+    t('plugins.music-together.menu.click-to-copy-id'),
+  );
+  hostId.addEventListener('click', () => hostId.select());
+
   const result = Popup({
     data: [
       {
@@ -29,6 +38,10 @@ export const createHostPopup = (props: HostPopupProps) => {
         icon: ElementFromHtml(IconKey),
         text: t('plugins.music-together.menu.click-to-copy-id'),
         onClick: () => props.onItemClick('music-together-copy-id'),
+      },
+      {
+        type: 'custom',
+        element: hostId,
       },
       {
         id: 'music-together-permission',
@@ -55,6 +68,10 @@ export const createHostPopup = (props: HostPopupProps) => {
   });
 
   return {
+    showManualCopy(id: string) {
+      hostId.value = id;
+      hostId.hidden = !id;
+    },
     ...status,
     ...result,
   };

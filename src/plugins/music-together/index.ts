@@ -7,9 +7,17 @@ import { createPlugin } from '@/utils';
 import { waitForElement } from '@/utils/wait-for-element';
 
 import { Connection, type ConnectionEventUnion } from './connection';
+import {
+  holdMediaPaused,
+  PreloadCoordinator,
+  shouldPreloadNext,
+  waitForMediaReady,
+  warmNextTrack,
+} from './preload-sync';
 import { Queue } from './queue';
 import style from './style.css?inline';
 import settingHTML from './templates/setting.html?raw';
+import { validTurnUrl } from './turn';
 import {
   getDefaultProfile,
   type Permission,
@@ -46,6 +54,12 @@ export default createPlugin<
   unknown,
   {
     connection?: Connection;
+    preloadCoordinator?: PreloadCoordinator;
+    preloadHoldRelease?: () => void;
+    preloadSafetyTimer?: ReturnType<typeof setTimeout>;
+    holdingVideoId?: string;
+    lastPreloadedNextId?: string;
+    turn?: RTCIceServer;
     ipc?: RendererContext<never>['ipc'];
     api: AppElement | null;
     queue?: Queue;
@@ -62,8 +76,25 @@ export default createPlugin<
       spinner: HTMLElement;
     };
     stateInterval?: number;
+    sendProgress: (playing?: boolean) => void;
+    onMediaPlaying: (event: Event) => void;
+    lastCorrection?: number;
+    lastTrack?: string;
     updateNext: boolean;
     ignoreChange: boolean;
+    startPreloadBarrier: (
+      videoId: string,
+      index: number,
+      startAt: number,
+      autoPlay: boolean,
+    ) => Promise<void>;
+    releasePreloadHold: () => void;
+    jumpToVideo: (
+      videoId?: string,
+      index?: number,
+      startAt?: number,
+      cueOnly?: boolean,
+    ) => void;
     rollbackInjector?: () => void;
     me?: Omit<Profile, 'id'>;
     profiles: Record<string, Profile>;
@@ -90,6 +121,38 @@ export default createPlugin<
   },
   stylesheets: [style],
   backend({ ipc }) {
+    ipc.handle('music-together:turn', async (url: string, username: string) =>
+      prompt({
+        title: t('plugins.music-together.menu.turn'),
+        label: t('plugins.music-together.dialog.turn-url'),
+        type: 'multiInput',
+        width: 480,
+        height: 310,
+        multiInputOptions: [
+          {
+            value: url,
+            inputAttrs: {
+              type: 'text',
+              placeholder: 'turn:relay.example.org:3478',
+            },
+          },
+          {
+            value: username,
+            inputAttrs: {
+              type: 'text',
+              placeholder: t('plugins.music-together.dialog.turn-user'),
+            },
+          },
+          {
+            inputAttrs: {
+              type: 'password',
+              placeholder: t('plugins.music-together.dialog.turn-password'),
+            },
+          },
+        ],
+        ...promptOptions(),
+      }),
+    );
     ipc.handle('music-together:prompt', async (title: string, label: string) =>
       prompt({
         title,
@@ -139,11 +202,241 @@ export default createPlugin<
           });
 
           this.updateNext = event.detail.name === 'dataloaded';
+
+          if (event.detail.name === 'dataloaded') {
+            const currentVideoId = this.playerApi?.getVideoData()?.video_id;
+            const conns = this.connection.getConnections();
+            if (currentVideoId && conns.length > 0 && currentVideoId !== this.lastTrack) {
+              this.lastTrack = currentVideoId;
+              await this.startPreloadBarrier(
+                currentVideoId,
+                this.queue?.selectedIndex ?? 0,
+                0,
+                true,
+              );
+            }
+          }
+        }
+      }
+    },
+
+    releasePreloadHold() {
+      if (this.preloadSafetyTimer) {
+        clearTimeout(this.preloadSafetyTimer);
+        this.preloadSafetyTimer = undefined;
+      }
+      if (this.preloadHoldRelease) {
+        this.preloadHoldRelease();
+        this.preloadHoldRelease = undefined;
+      }
+      this.holdingVideoId = undefined;
+    },
+
+    jumpToVideo(
+      videoId?: string,
+      index?: number,
+      startAt = 0,
+      cueOnly = false,
+    ) {
+      const player = this.playerApi;
+      if (!player) return;
+
+      const currentId = player.getVideoData()?.video_id;
+      if (videoId && currentId === videoId) return;
+
+      const openPlayerPage = () => {
+        const queueEl = document.querySelector<
+          HTMLElement & {
+            queue?: {
+              store?: {
+                store?: { dispatch: (action: unknown) => void };
+              };
+            };
+          }
+        >('#queue');
+        queueEl?.queue?.store?.store?.dispatch({
+          type: 'SET_PLAYER_PAGE_INFO',
+          payload: { open: true },
+        });
+      };
+
+      // 1. Prefer matching by videoId inside the synced queue (never trust a stale index alone)
+      if (videoId && this.queue) {
+        const listIdx = this.queue.videoList.findIndex(
+          (item) => item?.videoId === videoId,
+        );
+        if (listIdx >= 0) {
+          this.queue.setIndex(listIdx);
+          openPlayerPage();
+          return;
+        }
+        const flatIdx = this.queue.flatItems.findIndex(
+          (item) => item?.videoId === videoId,
+        );
+        if (flatIdx >= 0) {
+          this.queue.setIndex(flatIdx);
+          openPlayerPage();
+          return;
+        }
+      }
+
+      // 2. Fallback to explicit index if it matches videoId (or if videoId wasn't provided)
+      if (
+        typeof index === 'number' &&
+        index >= 0 &&
+        this.queue &&
+        (!videoId || this.queue.videoList[index]?.videoId === videoId)
+      ) {
+        if (this.queue.selectedIndex !== index) {
+          this.queue.setIndex(index);
+          openPlayerPage();
+          return;
+        }
+      }
+
+      // 3. Direct player API teleport when queue doesn't contain the video yet
+      if (videoId) {
+        const extPlayer = player as MusicPlayer & {
+          cueVideoById?: (id: string, startSeconds?: number) => void;
+          loadVideoById?: (id: string, startSeconds?: number) => void;
+        };
+        if (cueOnly && typeof extPlayer.cueVideoById === 'function') {
+          extPlayer.cueVideoById(videoId, startAt);
+        } else if (typeof extPlayer.loadVideoById === 'function') {
+          extPlayer.loadVideoById(videoId, startAt);
+        }
+        openPlayerPage();
+      }
+    },
+
+    async startPreloadBarrier(
+      videoId: string,
+      index: number,
+      startAt: number,
+      autoPlay: boolean,
+    ) {
+      if (this.connection?.mode !== 'host' || !this.playerApi) return;
+      const peerIds = this.connection
+        .getConnections()
+        .filter((c) => c.open)
+        .map((c) => c.peer);
+      if (peerIds.length === 0) return;
+
+      if (!this.preloadCoordinator) {
+        this.preloadCoordinator = new PreloadCoordinator();
+      }
+
+      const player = this.playerApi;
+      this.ignoreChange = true;
+      this.releasePreloadHold();
+      this.holdingVideoId = videoId;
+      this.preloadHoldRelease = holdMediaPaused(
+        () => player.pauseVideo(),
+        () => document.querySelector<HTMLVideoElement>('#movie_player video'),
+      );
+
+      const notify = (msg: string) =>
+        this.api?.handleAddToToastAction?.(createAddToToastAction(msg));
+
+      notify(`Préchargement… (0/${peerIds.length + 1} prêts)`);
+
+      this.preloadCoordinator.start(videoId, peerIds, 5000, async (status) => {
+        if (this.connection?.mode !== 'host') {
+          this.releasePreloadHold();
+          return;
+        }
+        this.releasePreloadHold();
+        const sentAt = Date.now();
+        await this.connection.broadcast('START_SYNC', {
+          videoId: status.videoId,
+          index,
+          startAt,
+          sentAt,
+          autoPlay,
+        });
+        const media = document.querySelector<HTMLVideoElement>(
+          '#movie_player video',
+        );
+        if (media && Math.abs(media.currentTime - startAt) > 0.1) {
+          player.seekTo(startAt);
+        }
+        if (autoPlay) {
+          player.playVideo();
+        }
+        setTimeout(() => {
+          this.ignoreChange = false;
+        }, 120);
+        notify(
+          status.timedOut
+            ? `Lecture lancée (${status.readyCount}/${status.totalCount} prêts, délai dépassé)`
+            : `Lecture synchronisée (${status.readyCount}/${status.totalCount} prêts)`,
+        );
+      });
+
+      await this.connection.broadcast('PREPARE_TRACK', {
+        videoId,
+        index,
+        startAt,
+        autoPlay,
+      });
+
+      await waitForMediaReady(
+        videoId,
+        () => this.playerApi?.getVideoData()?.video_id,
+        () => document.querySelector<HTMLVideoElement>('#movie_player video'),
+        4500,
+      );
+      this.preloadCoordinator.markHostReady(videoId);
+    },
+
+    onMediaPlaying(event: Event) {
+      // YouTube can report buffering for a while after the media clock resumes.
+      if (event.target === document.querySelector('#movie_player video'))
+        this.sendProgress(true);
+    },
+
+    sendProgress(playing = false) {
+      if (this.connection?.mode !== 'host' || !this.playerApi) return;
+      const media = document.querySelector<HTMLVideoElement>(
+        '#movie_player video',
+      );
+      const reported = this.playerApi.getPlayerState();
+      const running =
+        media && !media.paused && !media.seeking && media.readyState >= 3;
+      const state = playing || (reported === 3 && running) ? 1 : reported;
+      const currentTime = media?.currentTime ?? this.playerApi.getCurrentTime();
+      const duration = media?.duration ?? 0;
+      const currentIndex = this.queue?.selectedIndex ?? 0;
+      const currentVideoId = this.playerApi.getVideoData()?.video_id;
+
+      this.connection.broadcast('SYNC_PROGRESS', {
+        index: currentIndex,
+        videoId: currentVideoId,
+        progress: currentTime,
+        state,
+        sentAt: Date.now(),
+      });
+
+      // Near the end of the current track, speculatively preload the next track for everyone
+      if (state === 1 && shouldPreloadNext(currentTime, duration, 15)) {
+        const nextVideoId =
+          this.queue?.videoList[currentIndex + 1]?.videoId ??
+          this.queue?.flatItems[currentIndex + 1]?.videoId;
+        if (nextVideoId && nextVideoId !== this.lastPreloadedNextId) {
+          this.lastPreloadedNextId = nextVideoId;
+          warmNextTrack(nextVideoId);
+          void this.connection.broadcast('PRELOAD_NEXT', {
+            videoId: nextVideoId,
+          });
         }
       }
     },
 
     async videoStateChangeListener() {
+      if (this.connection?.mode === 'host') {
+        this.sendProgress();
+        return;
+      }
       if (this.connection?.mode !== 'guest') return;
       if (this.ignoreChange) return;
       if (this.permission !== 'all') return;
@@ -160,7 +453,8 @@ export default createPlugin<
 
     /* connection */
     async onHost() {
-      this.connection = new Connection();
+      this.popups.host.showManualCopy('');
+      this.connection = new Connection(this.turn);
       const wait = await this.connection.waitForReady().catch(() => null);
       if (!wait) return false;
 
@@ -168,13 +462,13 @@ export default createPlugin<
 
       this.profiles = {};
       this.putProfile(this.connection.id, {
-        id: this.connection.id,
         ...this.me,
+        id: this.connection.id,
       });
 
       this.queue?.setOwner({
-        id: this.connection.id,
         ...this.me,
+        id: this.connection.id,
       });
       const rawItems =
         this.queue?.flatItems?.map(
@@ -201,6 +495,7 @@ export default createPlugin<
         }
 
         if (!connection.open) {
+          this.preloadCoordinator?.removePeer(connection.peer);
           this.api?.handleAddToToastAction?.(
             createAddToToastAction(
               t('plugins.music-together.toast.user-disconnected', {
@@ -333,6 +628,24 @@ export default createPlugin<
             await this.connection?.broadcast('SYNC_QUEUE', {
               videoList: this.queue?.videoList ?? [],
             });
+            // Late-joiner catch-up: immediately send current track & timestamp to the joining peer only
+            if (conn && this.playerApi) {
+              const videoId = this.playerApi.getVideoData()?.video_id;
+              if (videoId) {
+                const media = document.querySelector<HTMLVideoElement>(
+                  '#movie_player video',
+                );
+                const state = this.playerApi.getPlayerState();
+                this.connection?.sendTo(conn, 'SYNC_PROGRESS', {
+                  index: this.queue?.selectedIndex ?? 0,
+                  videoId,
+                  progress:
+                    media?.currentTime ?? this.playerApi.getCurrentTime(),
+                  state: state === 2 ? 2 : 1,
+                  sentAt: Date.now(),
+                });
+              }
+            }
             break;
           }
           case 'SYNC_PROGRESS': {
@@ -365,7 +678,34 @@ export default createPlugin<
 
             break;
           }
+          case 'PRELOAD_NEXT': {
+            if (event.payload?.videoId) {
+              warmNextTrack(event.payload.videoId);
+            }
+            break;
+          }
+          case 'TRACK_READY': {
+            if (conn && event.payload?.videoId) {
+              this.preloadCoordinator?.markPeerReady(
+                conn.peer,
+                event.payload.videoId,
+              );
+              const progress = this.preloadCoordinator?.getProgress();
+              if (progress && this.preloadCoordinator?.isPendingFor(event.payload.videoId)) {
+                this.api?.handleAddToToastAction?.(
+                  createAddToToastAction(
+                    `Préchargement… (${progress.readyCount}/${progress.totalCount} prêts)`,
+                  ),
+                );
+              }
+            }
+            break;
+          }
+          case 'PREPARE_TRACK':
+          case 'START_SYNC':
+            break;
           case 'CONNECTION_CLOSED': {
+            this.preloadCoordinator?.cancel();
             this.queue?.off(listener);
             break;
           }
@@ -393,7 +733,7 @@ export default createPlugin<
     },
 
     async onJoin() {
-      this.connection = new Connection();
+      this.connection = new Connection(this.turn);
       const wait = await this.connection.waitForReady().catch(() => null);
       if (!wait) return false;
 
@@ -533,24 +873,185 @@ export default createPlugin<
             break;
           }
           case 'SYNC_PROGRESS': {
-            if (typeof event.payload?.progress === 'number') {
-              const currentTime = this.playerApi?.getCurrentTime() ?? 0;
-              if (Math.abs(event.payload.progress - currentTime) > 3)
-                this.playerApi?.seekTo(event.payload.progress);
-            }
-            if (this.playerApi?.getPlayerState() !== event.payload?.state) {
-              if (event.payload?.state === 2) this.playerApi?.pauseVideo();
-              if (event.payload?.state === 1) this.playerApi?.playVideo();
-            }
-            if (typeof event.payload?.index === 'number') {
-              const nowIndex = this.queue?.selectedIndex ?? 0;
+            const update = event.payload;
+            const player = this.playerApi;
+            if (!update || !player) break;
+            const { index, videoId, progress, state, sentAt } = update;
 
-              if (nowIndex !== event.payload.index) {
-                this.queue?.setIndex(event.payload.index);
+            // If we are holding playback for a synchronized preload, do not let SYNC_PROGRESS start us early.
+            if (this.holdingVideoId) {
+              if (videoId && player.getVideoData()?.video_id !== videoId) {
+                this.jumpToVideo(videoId, index, 0, true);
               }
+              break;
+            }
+
+            if (videoId && player.getVideoData()?.video_id !== videoId) {
+              this.jumpToVideo(videoId, index, progress ?? 0, false);
+              break;
+            }
+            if (
+              typeof index === 'number' &&
+              index >= 0 &&
+              this.queue &&
+              this.queue.selectedIndex !== index
+            ) {
+              this.queue.setIndex(index);
+              break;
+            }
+            if (state !== 1 && state !== 2) break;
+            if (this.lastTrack !== videoId) {
+              this.lastTrack = videoId;
+              this.lastCorrection = undefined;
+            }
+            const media = document.querySelector<HTMLVideoElement>(
+              '#movie_player video',
+            );
+            if (state === 2 && player.getPlayerState() !== 2)
+              player.pauseVideo();
+            if (
+              typeof progress === 'number' &&
+              Number.isFinite(progress) &&
+              progress >= 0 &&
+              media &&
+              media.readyState >= 2 &&
+              !media.seeking
+            ) {
+              const now = performance.now();
+              const age = Date.now() - (sentAt ?? Date.now());
+              // Ignore large wall-clock differences between devices.
+              const target =
+                progress +
+                (state === 1 && age > 0 && age < 100 ? age / 1000 : 0);
+              if (
+                Math.abs(target - media.currentTime) > 0.065 &&
+                (state === 2 || now - (this.lastCorrection ?? -Infinity) > 600)
+              ) {
+                this.lastCorrection = now;
+                // Allow a short decoder restart when seeking a playing track.
+                player.seekTo(target + (state === 1 ? 0.025 : 0));
+              }
+            }
+            if (
+              state === 1 &&
+              player.getPlayerState() !== 1 &&
+              player.getPlayerState() !== 3
+            )
+              player.playVideo();
+            break;
+          }
+          case 'PREPARE_TRACK': {
+            const payload = event.payload;
+            const player = this.playerApi;
+            if (!payload || !player) break;
+            const { videoId, index, startAt } = payload;
+
+            this.lastTrack = videoId;
+            this.lastCorrection = undefined;
+
+            // Block YouTube Music auto-play immediately until START_SYNC arrives.
+            this.releasePreloadHold();
+            this.holdingVideoId = videoId;
+            this.preloadHoldRelease = holdMediaPaused(
+              () => player.pauseVideo(),
+              () =>
+                document.querySelector<HTMLVideoElement>('#movie_player video'),
+            );
+            this.preloadSafetyTimer = setTimeout(() => {
+              this.releasePreloadHold();
+            }, 6500);
+
+            this.jumpToVideo(videoId, index, startAt ?? 0, true);
+
+            // If queue navigation didn't switch the video within 300ms, force-load it directly.
+            setTimeout(() => {
+              if (
+                this.holdingVideoId === videoId &&
+                this.playerApi?.getVideoData()?.video_id !== videoId
+              ) {
+                const extPlayer = this.playerApi as (MusicPlayer & {
+                  cueVideoById?: (id: string, startSeconds?: number) => void;
+                  loadVideoById?: (id: string, startSeconds?: number) => void;
+                }) | null;
+                if (typeof extPlayer?.cueVideoById === 'function') {
+                  extPlayer.cueVideoById(videoId, startAt ?? 0);
+                } else if (typeof extPlayer?.loadVideoById === 'function') {
+                  extPlayer.loadVideoById(videoId, startAt ?? 0);
+                } else {
+                  this.api?.navigate?.(
+                    `/watch?v=${encodeURIComponent(videoId)}`,
+                  );
+                }
+              }
+            }, 300);
+
+            this.api?.handleAddToToastAction?.(
+              createAddToToastAction('Préchargement du morceau…'),
+            );
+
+            const ready = await waitForMediaReady(
+              videoId,
+              () => this.playerApi?.getVideoData()?.video_id,
+              () =>
+                document.querySelector<HTMLVideoElement>('#movie_player video'),
+              4500,
+            );
+
+            const media = document.querySelector<HTMLVideoElement>(
+              '#movie_player video',
+            );
+            if (
+              ready &&
+              media &&
+              Math.abs(media.currentTime - (startAt ?? 0)) > 0.1
+            ) {
+              player.seekTo(startAt ?? 0);
+            }
+
+            await this.connection?.broadcast('TRACK_READY', {
+              videoId,
+              ready,
+            });
+            break;
+          }
+          case 'START_SYNC': {
+            const payload = event.payload;
+            const player = this.playerApi;
+            if (!payload || !player) break;
+            const { videoId, index, startAt, sentAt, autoPlay } = payload;
+
+            this.releasePreloadHold();
+
+            if (videoId && player.getVideoData()?.video_id !== videoId) {
+              this.jumpToVideo(videoId, index, startAt ?? 0, false);
+              if (autoPlay) player.playVideo();
+              break;
+            }
+
+            const media = document.querySelector<HTMLVideoElement>(
+              '#movie_player video',
+            );
+            const age = Date.now() - (sentAt ?? Date.now());
+            const target =
+              (startAt ?? 0) +
+              (autoPlay && age > 0 && age < 150 ? age / 1000 : 0);
+
+            if (media && Math.abs(target - media.currentTime) > 0.05) {
+              player.seekTo(target);
+            }
+            if (autoPlay) {
+              player.playVideo();
             }
             break;
           }
+          case 'PRELOAD_NEXT': {
+            if (event.payload?.videoId) {
+              warmNextTrack(event.payload.videoId);
+            }
+            break;
+          }
+          case 'TRACK_READY':
+            break;
           case 'PERMISSION': {
             if (!event.payload) {
               console.warn(
@@ -599,8 +1100,8 @@ export default createPlugin<
       if (!this.me) this.me = getDefaultProfile(this.connection.id);
       this.queue?.injection();
       this.queue?.setOwner({
-        id: this.connection.id,
         ...this.me,
+        id: this.connection.id,
       });
 
       const progress = Array.from(
@@ -657,6 +1158,11 @@ export default createPlugin<
     },
 
     onStop() {
+      this.releasePreloadHold();
+      this.preloadCoordinator?.cancel();
+      this.lastPreloadedNextId = undefined;
+      this.lastTrack = undefined;
+      this.lastCorrection = undefined;
       if (this.connection?.mode !== 'disconnected') {
         this.connection?.disconnect();
       }
@@ -701,6 +1207,20 @@ export default createPlugin<
     },
 
     async initMyProfile() {
+      const session = window as Window & {
+        yt?: { config_?: { LOGGED_IN?: boolean } };
+        ytcfg?: { get?: (key: string) => unknown };
+      };
+      if (
+        !(session.ytcfg?.get?.('LOGGED_IN') ?? session.yt?.config_?.LOGGED_IN)
+      ) {
+        const { handleId, name, thumbnail } = getDefaultProfile('');
+        this.me = { handleId, name, thumbnail };
+        this.popups.setting.setProfile(thumbnail);
+        this.popups.host.setProfile(thumbnail);
+        this.popups.guest.setProfile(thumbnail);
+        return;
+      }
       const accountButton = await waitForElement<HTMLElement>(
         '#right-content > ytmusic-settings-button *:where(tp-yt-paper-icon-button,yt-icon-button,.ytmusic-settings-button)',
         {
@@ -748,9 +1268,12 @@ export default createPlugin<
       this.api = document.querySelector<AppElement>('ytmusic-app');
 
       /* setup */
-      document
-        .querySelector('#right-content > ytmusic-settings-button')
-        ?.insertAdjacentHTML('beforebegin', settingHTML);
+      const nav =
+        document.querySelector('ytmusic-nav-bar #right-content') ??
+        document.querySelector('#right-content');
+      const account = nav?.querySelector(':scope > ytmusic-settings-button');
+      if (account) account.insertAdjacentHTML('beforebegin', settingHTML);
+      else nav?.insertAdjacentHTML('afterbegin', settingHTML);
       const setting = document.querySelector<HTMLElement>(
         '#music-together-setting-button',
       );
@@ -772,16 +1295,8 @@ export default createPlugin<
         spinner,
       };
 
-      this.stateInterval = window.setInterval(() => {
-        if (this.connection?.mode !== 'host') return;
-        const index = this.queue?.selectedIndex ?? 0;
-
-        this.connection.broadcast('SYNC_PROGRESS', {
-          progress: this.playerApi?.getCurrentTime(),
-          state: this.playerApi?.getPlayerState(),
-          index,
-        });
-      }, 1000);
+      document.addEventListener('playing', this.onMediaPlaying, true);
+      this.stateInterval = window.setInterval(() => this.sendProgress(), 150);
 
       /* UI */
       const hostPopup = createHostPopup({
@@ -811,7 +1326,7 @@ export default createPlugin<
                     t('plugins.music-together.toast.id-copy-failed'),
                   ),
                 );
-                hostPopup.dismiss();
+                hostPopup.showManualCopy(this.connection?.id ?? '');
               });
           }
 
@@ -858,6 +1373,34 @@ export default createPlugin<
       });
       const settingPopup = createSettingPopup({
         onItemClick: async (id) => {
+          if (id === 'music-together-turn') {
+            settingPopup.dismiss();
+            const fields = (await ipc.invoke(
+              'music-together:turn',
+              this.turn?.urls ?? '',
+              this.turn?.username ?? '',
+            )) as string[] | null;
+            if (!fields) return;
+            const urls = fields[0].trim();
+            const username = fields[1].trim();
+            const credential = fields[2];
+            const notify = (message: string) =>
+              this.api?.handleAddToToastAction?.(
+                createAddToToastAction(message),
+              );
+            if (!urls) {
+              this.turn = undefined;
+              notify(t('plugins.music-together.toast.turn-reset'));
+              return;
+            }
+            if (!validTurnUrl(urls) || !username || !credential) {
+              notify(t('plugins.music-together.toast.turn-invalid'));
+              return;
+            }
+            this.turn = { urls, username, credential };
+            notify(t('plugins.music-together.toast.turn-set'));
+            return;
+          }
           if (id === 'music-together-host') {
             settingPopup.dismiss();
             this.showSpinner();
@@ -881,6 +1424,7 @@ export default createPlugin<
                       t('plugins.music-together.toast.id-copy-failed'),
                     ),
                   );
+                  hostPopup.showManualCopy(this.connection?.id ?? '');
                   hostPopup.showAtAnchor(setting);
                 });
             } else {
@@ -949,12 +1493,14 @@ export default createPlugin<
       document.addEventListener('videodatachange', this.videoChangeListener);
     },
     stop() {
+      document.removeEventListener('playing', this.onMediaPlaying, true);
+      this.turn = undefined;
       const dividers = Array.from(
         document.querySelectorAll('.music-together-divider'),
       );
       dividers.forEach((divider) => divider.remove());
 
-      this.elements.setting?.remove();
+      this.elements?.setting?.remove();
       this.onStop();
       if (typeof this.stateInterval === 'number')
         clearInterval(this.stateInterval);

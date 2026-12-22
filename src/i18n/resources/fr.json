@@ -617,6 +617,9 @@
     "music-together": {
       "description": "Partage une playlist avec d'autres personnes. Quand l'hôte joue un son, tout les participants entendront le même son",
       "dialog": {
+        "turn-url": "Adresse TURN pour cette session (turn:relay.example.org:3478). Laisser vide pour rétablir les valeurs par défaut.",
+        "turn-user": "Identifiant TURN",
+        "turn-password": "Mot de passe TURN",
         "enter-host": "Entrer l'identifiant de l'hôte"
       },
       "internal": {
@@ -625,6 +628,7 @@
         "unknown-user": "Utilisateur inconnu"
       },
       "menu": {
+        "turn": "Serveur TURN…",
         "click-to-copy-id": "Copier l'identifiant de l'hôte",
         "close": "Fermer Music Together",
         "connected-users": "Utilisateurs connectés",
@@ -646,6 +650,9 @@
       },
       "name": "Music Together [BETA]",
       "toast": {
+        "turn-invalid": "Adresse ou identifiants TURN invalides. Réglages inchangés.",
+        "turn-set": "Relais TURN personnalisé sélectionné pour cette session",
+        "turn-reset": "Relais TURN par défaut rétablis",
         "add-song-failed": "Echec d'ajout de musique",
         "closed": "Music Together fermé",
         "disconnected": "Music Together déconnecté",
