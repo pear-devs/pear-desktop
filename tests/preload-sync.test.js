@@ -88,3 +88,35 @@ test('shouldPreloadNext triggers only inside the lead window', () => {
   assert.equal(shouldPreloadNext(0, 0, 15), false);
   assert.equal(shouldPreloadNext(NaN, 180, 15), false);
 });
+
+test('PreloadCoordinator ignores stale prepareId replies for the same videoId', () => {
+  const coord = new PreloadCoordinator();
+  let result = null;
+
+  const prepId = coord.start(
+    'vid-same',
+    ['p1'],
+    5000,
+    (status) => {
+      result = status;
+    },
+    'prep-new',
+  );
+
+  assert.equal(prepId, 'prep-new');
+  coord.markHostReady('vid-same', 'prep-old');
+  coord.markPeerReady('p1', 'vid-same', 'prep-old');
+  assert.equal(result, null);
+  assert.equal(coord.isPendingFor('vid-same', 'prep-old'), false);
+  assert.equal(coord.isPendingFor('vid-same', 'prep-new'), true);
+
+  coord.markHostReady('vid-same', 'prep-new');
+  assert.equal(result, null);
+  coord.markPeerReady('p1', 'vid-same', 'prep-new');
+  assert.deepEqual(result, {
+    videoId: 'vid-same',
+    readyCount: 2,
+    totalCount: 2,
+    timedOut: false,
+  });
+});

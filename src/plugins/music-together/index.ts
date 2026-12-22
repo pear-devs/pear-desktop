@@ -58,6 +58,7 @@ export default createPlugin<
     preloadHoldRelease?: () => void;
     preloadSafetyTimer?: ReturnType<typeof setTimeout>;
     holdingVideoId?: string;
+    prepareGeneration: number;
     lastPreloadedNextId?: string;
     turn?: RTCIceServer;
     ipc?: RendererContext<never>['ipc'];
@@ -165,6 +166,7 @@ export default createPlugin<
   renderer: {
     updateNext: false,
     ignoreChange: false,
+    prepareGeneration: 0,
     permission: 'playlist',
     popups: {} as {
       host: ReturnType<typeof createHostPopup>;
@@ -338,55 +340,75 @@ export default createPlugin<
       const notify = (msg: string) =>
         this.api?.handleAddToToastAction?.(createAddToToastAction(msg));
 
-      notify(`Préchargement… (0/${peerIds.length + 1} prêts)`);
+      notify(
+        t('plugins.music-together.toast.preload-progress', {
+          ready: 0,
+          total: peerIds.length + 1,
+        }),
+      );
 
-      this.preloadCoordinator.start(videoId, peerIds, 5000, async (status) => {
-        if (this.connection?.mode !== 'host') {
+      const prepareId = this.preloadCoordinator.start(
+        videoId,
+        peerIds,
+        5000,
+        async (status) => {
+          if (this.connection?.mode !== 'host') {
+            this.releasePreloadHold();
+            return;
+          }
           this.releasePreloadHold();
-          return;
-        }
-        this.releasePreloadHold();
-        const sentAt = Date.now();
-        await this.connection.broadcast('START_SYNC', {
-          videoId: status.videoId,
-          index,
-          startAt,
-          sentAt,
-          autoPlay,
-        });
-        const media = document.querySelector<HTMLVideoElement>(
-          '#movie_player video',
-        );
-        if (media && Math.abs(media.currentTime - startAt) > 0.1) {
-          player.seekTo(startAt);
-        }
-        if (autoPlay) {
-          player.playVideo();
-        }
-        setTimeout(() => {
-          this.ignoreChange = false;
-        }, 120);
-        notify(
-          status.timedOut
-            ? `Lecture lancée (${status.readyCount}/${status.totalCount} prêts, délai dépassé)`
-            : `Lecture synchronisée (${status.readyCount}/${status.totalCount} prêts)`,
-        );
-      });
+          const sentAt = Date.now();
+          await this.connection.broadcast('START_SYNC', {
+            prepareId,
+            videoId: status.videoId,
+            index,
+            startAt,
+            sentAt,
+            autoPlay,
+          });
+          const media = document.querySelector<HTMLVideoElement>(
+            '#movie_player video',
+          );
+          if (media && Math.abs(media.currentTime - startAt) > 0.1) {
+            player.seekTo(startAt);
+          }
+          if (autoPlay) {
+            player.playVideo();
+          }
+          setTimeout(() => {
+            this.ignoreChange = false;
+          }, 120);
+          notify(
+            t(
+              status.timedOut
+                ? 'plugins.music-together.toast.preload-timeout'
+                : 'plugins.music-together.toast.preload-complete',
+              {
+                ready: status.readyCount,
+                total: status.totalCount,
+              },
+            ),
+          );
+        },
+      );
 
       await this.connection.broadcast('PREPARE_TRACK', {
+        prepareId,
         videoId,
         index,
         startAt,
         autoPlay,
       });
 
-      await waitForMediaReady(
+      const hostReady = await waitForMediaReady(
         videoId,
         () => this.playerApi?.getVideoData()?.video_id,
         () => document.querySelector<HTMLVideoElement>('#movie_player video'),
         4500,
       );
-      this.preloadCoordinator.markHostReady(videoId);
+      if (hostReady) {
+        this.preloadCoordinator.markHostReady(videoId, prepareId);
+      }
     },
 
     onMediaPlaying(event: Event) {
@@ -685,16 +707,26 @@ export default createPlugin<
             break;
           }
           case 'TRACK_READY': {
-            if (conn && event.payload?.videoId) {
+            if (conn && event.payload?.videoId && event.payload.ready) {
               this.preloadCoordinator?.markPeerReady(
                 conn.peer,
                 event.payload.videoId,
+                event.payload.prepareId,
               );
               const progress = this.preloadCoordinator?.getProgress();
-              if (progress && this.preloadCoordinator?.isPendingFor(event.payload.videoId)) {
+              if (
+                progress &&
+                this.preloadCoordinator?.isPendingFor(
+                  event.payload.videoId,
+                  event.payload.prepareId,
+                )
+              ) {
                 this.api?.handleAddToToastAction?.(
                   createAddToToastAction(
-                    `Préchargement… (${progress.readyCount}/${progress.totalCount} prêts)`,
+                    t('plugins.music-together.toast.preload-progress', {
+                      ready: progress.readyCount,
+                      total: progress.totalCount,
+                    }),
                   ),
                 );
               }
@@ -944,13 +976,14 @@ export default createPlugin<
             const payload = event.payload;
             const player = this.playerApi;
             if (!payload || !player) break;
-            const { videoId, index, startAt } = payload;
+            const { prepareId, videoId, index, startAt } = payload;
 
             this.lastTrack = videoId;
             this.lastCorrection = undefined;
 
             // Block YouTube Music auto-play immediately until START_SYNC arrives.
             this.releasePreloadHold();
+            const generation = ++this.prepareGeneration;
             this.holdingVideoId = videoId;
             this.preloadHoldRelease = holdMediaPaused(
               () => player.pauseVideo(),
@@ -958,7 +991,9 @@ export default createPlugin<
                 document.querySelector<HTMLVideoElement>('#movie_player video'),
             );
             this.preloadSafetyTimer = setTimeout(() => {
-              this.releasePreloadHold();
+              if (generation === this.prepareGeneration) {
+                this.releasePreloadHold();
+              }
             }, 6500);
 
             this.jumpToVideo(videoId, index, startAt ?? 0, true);
@@ -966,6 +1001,7 @@ export default createPlugin<
             // If queue navigation didn't switch the video within 300ms, force-load it directly.
             setTimeout(() => {
               if (
+                generation === this.prepareGeneration &&
                 this.holdingVideoId === videoId &&
                 this.playerApi?.getVideoData()?.video_id !== videoId
               ) {
@@ -986,7 +1022,9 @@ export default createPlugin<
             }, 300);
 
             this.api?.handleAddToToastAction?.(
-              createAddToToastAction('Préchargement du morceau…'),
+              createAddToToastAction(
+                t('plugins.music-together.toast.preload-guest'),
+              ),
             );
 
             const ready = await waitForMediaReady(
@@ -996,6 +1034,14 @@ export default createPlugin<
                 document.querySelector<HTMLVideoElement>('#movie_player video'),
               4500,
             );
+
+            // Abort if a newer preparation started or Music Together stopped while buffering.
+            if (
+              generation !== this.prepareGeneration ||
+              this.connection?.mode !== 'guest'
+            ) {
+              break;
+            }
 
             const media = document.querySelector<HTMLVideoElement>(
               '#movie_player video',
@@ -1009,6 +1055,7 @@ export default createPlugin<
             }
 
             await this.connection?.broadcast('TRACK_READY', {
+              prepareId,
               videoId,
               ready,
             });
@@ -1158,6 +1205,7 @@ export default createPlugin<
     },
 
     onStop() {
+      this.prepareGeneration += 1;
       this.releasePreloadHold();
       this.preloadCoordinator?.cancel();
       this.lastPreloadedNextId = undefined;
