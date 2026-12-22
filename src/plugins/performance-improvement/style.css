@@ -1,0 +1,5 @@
+/* Skip style, layout and paint for list rows outside the viewport. */
+ytmusic-responsive-list-item-renderer {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 64px;
+}
