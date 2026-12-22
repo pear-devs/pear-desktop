@@ -1,4 +1,5 @@
 export type PrepareTrackPayload = {
+  prepareId?: string;
   videoId: string;
   index?: number;
   startAt: number;
@@ -6,11 +7,13 @@ export type PrepareTrackPayload = {
 };
 
 export type TrackReadyPayload = {
+  prepareId?: string;
   videoId: string;
   ready: boolean;
 };
 
 export type StartSyncPayload = {
+  prepareId?: string;
   videoId: string;
   index?: number;
   startAt: number;
@@ -26,6 +29,7 @@ export type PreloadStatus = {
 };
 
 export class PreloadCoordinator {
+  private prepareId = '';
   private videoId = '';
   private expectedPeers = new Set<string>();
   private readyPeers = new Set<string>();
@@ -39,8 +43,10 @@ export class PreloadCoordinator {
     peerIds: string[],
     timeoutMs: number,
     onComplete: (status: PreloadStatus) => void,
+    prepareId = `${videoId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
   ) {
     this.cancel();
+    this.prepareId = prepareId;
     this.videoId = videoId;
     this.expectedPeers = new Set(peerIds);
     this.readyPeers = new Set();
@@ -51,16 +57,23 @@ export class PreloadCoordinator {
     this.timer = setTimeout(() => {
       this.finish(true);
     }, timeoutMs);
+    return this.prepareId;
   }
 
-  markHostReady(videoId: string) {
+  get currentPrepareId() {
+    return this.prepareId;
+  }
+
+  markHostReady(videoId: string, prepareId?: string) {
     if (this.finished || videoId !== this.videoId) return;
+    if (prepareId !== undefined && prepareId !== this.prepareId) return;
     this.hostReady = true;
     this.check();
   }
 
-  markPeerReady(peerId: string, videoId: string) {
+  markPeerReady(peerId: string, videoId: string, prepareId?: string) {
     if (this.finished || videoId !== this.videoId) return;
+    if (prepareId !== undefined && prepareId !== this.prepareId) return;
     if (!this.expectedPeers.has(peerId)) return;
     this.readyPeers.add(peerId);
     this.check();
@@ -85,8 +98,10 @@ export class PreloadCoordinator {
     };
   }
 
-  isPendingFor(videoId: string) {
-    return !this.finished && this.videoId === videoId;
+  isPendingFor(videoId: string, prepareId?: string) {
+    if (this.finished || this.videoId !== videoId) return false;
+    if (prepareId !== undefined && prepareId !== this.prepareId) return false;
+    return true;
   }
 
   cancel() {
