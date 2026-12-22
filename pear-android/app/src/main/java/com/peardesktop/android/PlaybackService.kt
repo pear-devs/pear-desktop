@@ -113,9 +113,12 @@ class PlaybackService : Service() {
                     durationMs = intent.getLongExtra(EXTRA_DURATION, durationMs)
                     positionMs = intent.getLongExtra(EXTRA_POSITION, positionMs)
 
-                    if (newArt.isNotBlank() && newArt != currentArtworkUrl) {
+                    if (newArt != currentArtworkUrl) {
+                        currentArtworkBitmap = null
                         currentArtworkUrl = newArt
-                        fetchArtwork(newArt)
+                        if (newArt.isNotBlank()) {
+                            fetchArtwork(newArt)
+                        }
                     }
                 }
                 updateMediaSession()
@@ -137,10 +140,8 @@ class PlaybackService : Service() {
                 if (bmp != null && url == currentArtworkUrl) {
                     currentArtworkBitmap = bmp
                     updateMediaSession()
-                    if (showNotification) {
-                        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-                        nm.notify(NOTIFICATION_ID, buildNotification())
-                    }
+                    val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIFICATION_ID, buildNotification())
                 }
             } catch (_: Exception) {
             }
