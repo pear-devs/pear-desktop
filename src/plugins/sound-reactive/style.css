@@ -1,0 +1,31 @@
+#sound-reactive-progress {
+  position: fixed;
+  z-index: 10000002;
+  margin: 0;
+  padding: 0;
+  pointer-events: none;
+}
+
+#ytmd-video-background > #sound-reactive-pulse {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  box-shadow: inset 0 0 90px 10px rgb(255 44 70 / 55%);
+}
+
+/* The current line takes the beat through one variable written per frame. */
+#synced-lyrics-container .current .text-lyrics {
+  transform-origin: center;
+  transform: scale(calc(1 + var(--ytmd-sound-reactive-beat, 0) * 0.025));
+  filter: drop-shadow(
+    0 0 calc(var(--ytmd-sound-reactive-beat, 0) * 16px) rgb(255 44 70 / 40%)
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #synced-lyrics-container .current .text-lyrics {
+    transform: none;
+    filter: none;
+  }
+}

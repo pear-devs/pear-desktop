@@ -23,6 +23,8 @@ declare global {
     ipcRenderer: typeof electronIpcRenderer;
     mainConfig: typeof config;
     electronIs: typeof is;
+    /** The app's single Web Audio graph for the player element. */
+    peardAudio?: Compressor;
     ELECTRON_RENDERER_URL: string | undefined;
     /**
      * Internal variable (Last interaction time)
