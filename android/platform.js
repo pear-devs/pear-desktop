@@ -46,6 +46,7 @@ let configState = structuredClone(DEFAULT_CONFIG);
 let lastSongInfo = null;
 let lastNotifiedVideoId = '';
 let lastScrobbledVideoId = '';
+let lastScrobbledElapsed = 0;
 let lastMediaSignature = '';
 let lastSponsorBlockVideoId = '';
 let modalOpen = false;
@@ -227,6 +228,9 @@ function handleSendSideEffects(channel, args) {
         lastSponsorBlockVideoId = normalized.videoId;
         maybeFetchSponsorBlock(normalized.videoId);
       }
+      // Reset scrobble suppression for each new playthrough (including repeat-one)
+      lastScrobbledVideoId = '';
+      lastScrobbledElapsed = 0;
       if (normalized.videoId !== prevVideoId) {
         maybeSendSongNotification(lastSongInfo);
         maybeScrobbleListenBrainz(lastSongInfo, 'playing_now');
@@ -238,8 +242,18 @@ function handleSendSideEffects(channel, args) {
   }
   if (channel === 'peard:time-changed' && lastSongInfo) {
     const elapsed = Number(args[0]) || 0;
-    lastSongInfo.elapsedSeconds = elapsed;
     const duration = Number(lastSongInfo.songDuration) || 0;
+    // Detect natural repeat-one restart (jumped back to <= 2s after passing the scrobble threshold)
+    if (
+      lastScrobbledVideoId === lastSongInfo.videoId &&
+      lastScrobbledElapsed >= Math.min(duration * 0.5, 240) &&
+      elapsed <= 2 &&
+      duration >= 30
+    ) {
+      lastScrobbledVideoId = '';
+    }
+    lastSongInfo.elapsedSeconds = elapsed;
+    lastScrobbledElapsed = elapsed;
     if (
       lastSongInfo.videoId &&
       lastSongInfo.videoId !== lastScrobbledVideoId &&
@@ -410,7 +424,11 @@ async function maybeScrobbleListenBrainz(info, listenType) {
         };
 
   try {
-    await fetch(`${(lb.apiRoot || 'https://api.listenbrainz.org').replace(/\/+$/, '')}/1/submit-listens`, {
+    const apiRoot = (lb.apiRoot || 'https://api.listenbrainz.org/1/').replace(/\/+$/, '');
+    const submitUrl = apiRoot.endsWith('/1')
+      ? `${apiRoot}/submit-listens`
+      : `${apiRoot}/1/submit-listens`;
+    await fetch(submitUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
