@@ -79,7 +79,18 @@ class LocalApiServer(
                     Log.i(TAG, "Pear API server listening on 127.0.0.1:$port")
                     while (running && generation == myGen) {
                         val client = localSocket.accept()
-                        activeSockets.add(client)
+                        val accepted = synchronized(this@LocalApiServer) {
+                            if (!running || generation != myGen) {
+                                false
+                            } else {
+                                activeSockets.add(client)
+                                true
+                            }
+                        }
+                        if (!accepted) {
+                            runCatching { client.close() }
+                            continue
+                        }
                         try {
                             executor.execute {
                                 try {
@@ -125,11 +136,15 @@ class LocalApiServer(
     }
 
     fun shutdown() {
-        stop()
-        for (client in activeSockets) {
+        val socketsToClose: List<Socket>
+        synchronized(this) {
+            stop()
+            socketsToClose = activeSockets.toList()
+            activeSockets.clear()
+        }
+        for (client in socketsToClose) {
             runCatching { client.close() }
         }
-        activeSockets.clear()
         watchdog.shutdownNow()
         executor.shutdownNow()
     }
