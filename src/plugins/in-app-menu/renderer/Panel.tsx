@@ -38,6 +38,26 @@ const panelStyle = cacheNoArgs(
     border-radius: 8px;
     overflow: auto;
 
+    &::-webkit-scrollbar {
+      width: 8px;
+      background-color: transparent;
+    }
+    &::-webkit-scrollbar-track {
+      background-color: transparent;
+    }
+    &::-webkit-scrollbar-thumb {
+      background-color: rgb(126, 126, 126);
+      border: 1px solid transparent;
+      border-radius: 5px;
+      background-clip: content-box;
+    }
+    &::-webkit-scrollbar-thumb:hover {
+      background-color: rgb(160, 160, 160);
+    }
+    &::-webkit-scrollbar-button {
+      display: none;
+    }
+
     background-color: color-mix(
       in srgb,
       var(--titlebar-background-color, #030303) 50%,
