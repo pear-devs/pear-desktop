@@ -7,6 +7,13 @@ import {
   PeerErrorType,
 } from 'peerjs';
 
+import { iceServers } from './turn';
+
+import type {
+  PrepareTrackPayload,
+  StartSyncPayload,
+  TrackReadyPayload,
+} from './preload-sync';
 import type { Permission, Profile, VideoData } from './types';
 
 export type ConnectionEventMap = {
@@ -19,8 +26,18 @@ export type ConnectionEventMap = {
   SYNC_PROFILE: { profiles: Record<string, Profile> } | undefined;
   SYNC_QUEUE: { videoList: VideoData[] } | undefined;
   SYNC_PROGRESS:
-    | { progress?: number; state?: number; index?: number }
+    | {
+        progress?: number;
+        state?: number;
+        index?: number;
+        videoId?: string;
+        sentAt?: number;
+      }
     | undefined;
+  PREPARE_TRACK: PrepareTrackPayload;
+  TRACK_READY: TrackReadyPayload;
+  START_SYNC: StartSyncPayload;
+  PRELOAD_NEXT: { videoId: string };
   PERMISSION: Permission | undefined;
   CONNECTION_CLOSED: null;
 };
@@ -63,29 +80,11 @@ export class Connection {
   private listeners: ConnectionListener[] = [];
   private connectionListeners: ((connection?: DataConnection) => void)[] = [];
 
-  constructor() {
+  constructor(turn?: RTCIceServer) {
     this.peer = new Peer({
       debug: 0,
       config: {
-        iceServers: [
-          { urls: 'stun:stun.l.google.com:19302' },
-          {
-            urls: [
-              'turn:eu-0.turn.peerjs.com:3478',
-              'turn:us-0.turn.peerjs.com:3478',
-            ],
-            username: 'peerjs',
-            credential: 'peerjsp',
-          },
-          {
-            urls: 'stun:freestun.net:3478',
-          },
-          {
-            urls: 'turn:freestun.net:3478',
-            username: 'free',
-            credential: 'free',
-          },
-        ],
+        iceServers: iceServers(turn),
         sdpSemantics: 'unified-plan',
       },
     });
@@ -205,6 +204,15 @@ export class Connection {
         (conn) => conn.send({ type, payload, after }) ?? Promise.resolve(),
       ),
     );
+  }
+
+  public sendTo<Event extends keyof ConnectionEventMap>(
+    conn: DataConnection,
+    type: Event,
+    payload: ConnectionEventMap[Event],
+  ) {
+    if (!conn?.open) return;
+    conn.send({ type, payload });
   }
 
   public on(listener: ConnectionListener) {

@@ -617,6 +617,9 @@
     "music-together": {
       "description": "Share a playlist with others. When the host plays a song, everyone else will hear the same song",
       "dialog": {
+        "turn-url": "TURN address for this session (turn:relay.example.org:3478). Leave blank to restore defaults.",
+        "turn-user": "TURN username",
+        "turn-password": "TURN password",
         "enter-host": "Enter Host ID"
       },
       "internal": {
@@ -625,6 +628,7 @@
         "unknown-user": "Unknown User"
       },
       "menu": {
+        "turn": "TURN server…",
         "click-to-copy-id": "Copy Host ID",
         "close": "Close Music Together",
         "connected-users": "Connected Users",
@@ -646,6 +650,13 @@
       },
       "name": "Music Together [Beta]",
       "toast": {
+        "turn-invalid": "Invalid TURN address or credentials. Settings unchanged.",
+        "turn-set": "Custom TURN relay selected for this session",
+        "turn-reset": "Default TURN relays restored",
+        "preload-progress": "Preloading… ({{ready}}/{{total}} ready)",
+        "preload-guest": "Preloading track…",
+        "preload-complete": "Synchronized playback ({{ready}}/{{total}} ready)",
+        "preload-timeout": "Playback started ({{ready}}/{{total}} ready, timed out)",
         "add-song-failed": "Failed to add song",
         "closed": "Music Together closed",
         "disconnected": "Music Together disconnected",
