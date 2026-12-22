@@ -259,7 +259,7 @@ export default defineConfig({
       fileName: () => 'pear.js',
       cssFileName: 'pear',
     },
-    outDir: resolve('../pear-android/app/src/main/assets/desktop'),
+    outDir: resolve('pear-android/app/src/main/assets/desktop'),
     emptyOutDir: true,
   },
 });

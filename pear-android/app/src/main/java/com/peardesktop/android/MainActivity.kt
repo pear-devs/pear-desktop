@@ -48,6 +48,8 @@ class MainActivity : Activity() {
     companion object {
         private const val TAG = "PearAndroid"
         private const val START_URL = "https://music.youtube.com"
+        private const val TRUSTED_YTM_HOST = "music.youtube.com"
+        private const val REQ_STORAGE_PERMISSION = 102
         private const val PREFS_NAME = "pear_desktop_prefs"
         private const val KEY_CONFIG = "config_json"
         private const val DESKTOP_USER_AGENT =
@@ -83,6 +85,28 @@ class MainActivity : Activity() {
             }
         }
 
+        private fun isExactOrSubdomain(host: String, domain: String): Boolean =
+            host == domain || host.endsWith(".$domain")
+
+        private fun isTrustedYtmUri(uri: Uri?): Boolean =
+            uri != null &&
+                uri.scheme.equals("https", ignoreCase = true) &&
+                uri.host?.lowercase() == TRUSTED_YTM_HOST
+
+        private fun isGoogleAuthHost(host: String): Boolean =
+            isExactOrSubdomain(host, "accounts.google.com") ||
+                isExactOrSubdomain(host, "myaccount.google.com")
+
+        private fun isAllowedInAppUri(uri: Uri?): Boolean {
+            if (uri == null || !uri.scheme.equals("https", ignoreCase = true)) return false
+            val host = uri.host?.lowercase() ?: return false
+            return isExactOrSubdomain(host, "youtube.com") ||
+                isExactOrSubdomain(host, "google.com") ||
+                isExactOrSubdomain(host, "googleusercontent.com") ||
+                isExactOrSubdomain(host, "gstatic.com") ||
+                isExactOrSubdomain(host, "ytimg.com")
+        }
+
         private val AD_TRACKER_PATTERNS = listOf(
             "doubleclick.net",
             "googlesyndication.com",
@@ -106,6 +130,11 @@ class MainActivity : Activity() {
 
     @Volatile
     private var latestSongStateJson = "{}"
+
+    @Volatile
+    private var currentMainFrameUrl: String = START_URL
+
+    private var pendingDownload: Pair<String, String>? = null
 
     private lateinit var apiServer: LocalApiServer
 
@@ -213,7 +242,26 @@ class MainActivity : Activity() {
                 resultMsg: android.os.Message?
             ): Boolean {
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
-                transport.webView = webView
+                // Never return the parent bridged WebView for window.open()
+                val popupView = WebView(this@MainActivity).apply {
+                    settings.javaScriptEnabled = true
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            v: WebView,
+                            request: WebResourceRequest
+                        ): Boolean {
+                            val uri = request.url
+                            if (isAllowedInAppUri(uri)) {
+                                webView.loadUrl(uri.toString())
+                            } else {
+                                runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                            }
+                            v.destroy()
+                            return true
+                        }
+                    }
+                }
+                transport.webView = popupView
                 resultMsg.sendToTarget()
                 return true
             }
@@ -259,40 +307,37 @@ class MainActivity : Activity() {
             }
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                val host = request.url.host?.lowercase() ?: return false
+                val uri = request.url
+                val host = uri.host?.lowercase() ?: return true
                 // Switch to clean mobile Chrome UA (no '; wv') for Google sign-in pages
-                if (host.contains("accounts.google.") || host.contains("myaccount.google.")) {
+                if (uri.scheme.equals("https", ignoreCase = true) && isGoogleAuthHost(host)) {
                     if (view.settings.userAgentString != LOGIN_USER_AGENT) {
                         view.settings.userAgentString = LOGIN_USER_AGENT
                     }
                     return false
                 }
-                if (host.contains("music.youtube.com")) {
+                if (isTrustedYtmUri(uri)) {
                     if (view.settings.userAgentString != DESKTOP_USER_AGENT) {
                         view.settings.userAgentString = DESKTOP_USER_AGENT
                     }
                     return false
                 }
-                if (host.contains("youtube.com") ||
-                    host.contains("google.com") ||
-                    host.contains("googleusercontent.com") ||
-                    host.contains("gstatic.com") ||
-                    host.contains("ytimg.com")
-                ) {
+                if (isAllowedInAppUri(uri)) {
                     return false
                 }
                 return try {
-                    startActivity(Intent(Intent.ACTION_VIEW, request.url))
+                    startActivity(Intent(Intent.ACTION_VIEW, uri))
                     true
                 } catch (_: Exception) {
-                    false
+                    true
                 }
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
+                currentMainFrameUrl = url ?: ""
                 Log.i(TAG, "onPageFinished: $url")
-                if (url != null && url.startsWith("https://music.youtube.com")) {
+                if (url != null && isTrustedYtmUri(Uri.parse(url))) {
                     injectPearDesktop(view)
                 }
             }
@@ -435,9 +480,41 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         PlaybackService.commandListener = null
-        apiServer.stop()
+        apiServer.shutdown()
         CookieManager.getInstance().flush()
         super.onDestroy()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_STORAGE_PERMISSION) {
+            val pending = pendingDownload
+            pendingDownload = null
+            if (pending != null && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                enqueueDownload(pending.first, pending.second)
+            } else if (pending != null) {
+                Toast.makeText(this, "Permission stockage refusée", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun enqueueDownload(url: String, filename: String) {
+        try {
+            val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+            val req = DownloadManager.Request(Uri.parse(url))
+                .setTitle(filename)
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
+            dm.enqueue(req)
+            Toast.makeText(this@MainActivity, "Téléchargement démarré: $filename", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Log.e(TAG, "downloadUrl failed", e)
+            Toast.makeText(this@MainActivity, "Échec du téléchargement", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -505,14 +582,19 @@ class MainActivity : Activity() {
 
     private inner class PearAndroidBridge {
 
+        private fun isTrustedCaller(): Boolean =
+            isTrustedYtmUri(runCatching { Uri.parse(currentMainFrameUrl) }.getOrNull())
+
         @JavascriptInterface
         fun getConfigJson(): String {
+            if (!isTrustedCaller()) return "{}"
             val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             return prefs.getString(KEY_CONFIG, "{}") ?: "{}"
         }
 
         @JavascriptInterface
         fun saveConfigJson(json: String) {
+            if (!isTrustedCaller()) return
             getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_CONFIG, json)
@@ -569,15 +651,22 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun setDoNotTrack(enabled: Boolean) {
+            if (!isTrustedCaller()) return
             doNotTrackEnabled = enabled
             Log.i(TAG, "do-not-track set to $enabled")
         }
 
         @JavascriptInterface
         fun setApiServer(enabled: Boolean, port: Int) {
+            setApiServerWithAuth(enabled, port, "", false)
+        }
+
+        @JavascriptInterface
+        fun setApiServerWithAuth(enabled: Boolean, port: Int, token: String, requireAuth: Boolean) {
+            if (!isTrustedCaller()) return
             val safePort = if (port in 1024..65535) port else 26538
             if (enabled) {
-                apiServer.start(safePort)
+                apiServer.start(safePort, token, requireAuth)
             } else {
                 apiServer.stop()
             }
@@ -585,19 +674,21 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun downloadUrl(url: String, filename: String) {
+            if (!isTrustedCaller()) return
+            val parsed = runCatching { Uri.parse(url) }.getOrNull() ?: return
+            if (!parsed.scheme.equals("https", ignoreCase = true) && !parsed.scheme.equals("http", ignoreCase = true)) {
+                return
+            }
+            val safeName = filename.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(120).ifBlank { "pear-track.mp4" }
             runOnUiThread {
-                try {
-                    val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
-                    val req = DownloadManager.Request(Uri.parse(url))
-                        .setTitle(filename)
-                        .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                        .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
-                    dm.enqueue(req)
-                    Toast.makeText(this@MainActivity, "Téléchargement démarré: $filename", Toast.LENGTH_SHORT).show()
-                } catch (e: Exception) {
-                    Log.e(TAG, "downloadUrl failed", e)
-                    Toast.makeText(this@MainActivity, "Échec du téléchargement", Toast.LENGTH_SHORT).show()
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                    checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    pendingDownload = Pair(url, safeName)
+                    requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_STORAGE_PERMISSION)
+                    return@runOnUiThread
                 }
+                enqueueDownload(url, safeName)
             }
         }
 

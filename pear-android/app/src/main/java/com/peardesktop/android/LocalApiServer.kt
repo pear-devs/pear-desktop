@@ -2,13 +2,17 @@ package com.peardesktop.android
 
 import android.util.Log
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Lightweight embedded HTTP API server implementing Pear Desktop's api-server plugin
@@ -20,72 +24,170 @@ class LocalApiServer(
 ) {
     companion object {
         private const val TAG = "PearApiServer"
+        private const val MAX_HEADERS = 64
+        private const val MAX_LINE_BYTES = 8192
+        private const val MAX_BODY_BYTES = 65536
+        private const val REQUEST_DEADLINE_MS = 5000L
     }
 
     private var serverSocket: ServerSocket? = null
+    @Volatile
     private var running = false
-    private val executor = Executors.newCachedThreadPool()
+    @Volatile
+    private var generation = 0L
+    @Volatile
+    private var authToken: String = ""
+    @Volatile
+    private var requireAuth: Boolean = false
+
+    private val executor = ThreadPoolExecutor(
+        4,
+        16,
+        30L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(32),
+        ThreadPoolExecutor.AbortPolicy()
+    )
+    private val watchdog = Executors.newSingleThreadScheduledExecutor()
+
     var currentPort: Int = 26538
         private set
 
     @Synchronized
-    fun start(port: Int = 26538) {
+    fun start(port: Int = 26538, authToken: String = "", requireAuth: Boolean = false) {
+        this.authToken = authToken.trim()
+        this.requireAuth = requireAuth
         if (running && currentPort == port) return
         stop()
         currentPort = port
+        val myGen = ++generation
         running = true
-        executor.execute {
-            try {
-                serverSocket = ServerSocket(port, 16, InetAddress.getByName("0.0.0.0"))
-                Log.i(TAG, "Pear API server listening on port $port")
-                while (running) {
-                    val client = serverSocket?.accept() ?: break
-                    executor.execute { handleClient(client) }
+
+        try {
+            executor.execute {
+                var localSocket: ServerSocket? = null
+                try {
+                    localSocket = ServerSocket(port, 16, InetAddress.getByName("127.0.0.1"))
+                    synchronized(this@LocalApiServer) {
+                        if (!running || generation != myGen) {
+                            return@execute
+                        }
+                        serverSocket = localSocket
+                    }
+                    Log.i(TAG, "Pear API server listening on 127.0.0.1:$port")
+                    while (running && generation == myGen) {
+                        val client = localSocket.accept()
+                        try {
+                            executor.execute { handleClient(client) }
+                        } catch (_: RejectedExecutionException) {
+                            runCatching { client.close() }
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (running && generation == myGen) {
+                        Log.e(TAG, "API server error on port $port", e)
+                    }
+                } finally {
+                    runCatching { localSocket?.close() }
+                    synchronized(this@LocalApiServer) {
+                        if (generation == myGen) {
+                            if (serverSocket === localSocket) {
+                                serverSocket = null
+                            }
+                            running = false
+                        }
+                    }
                 }
-            } catch (e: Exception) {
-                if (running) Log.e(TAG, "API server error on port $port", e)
-            } finally {
-                running = false
             }
+        } catch (e: RejectedExecutionException) {
+            running = false
+            Log.e(TAG, "Could not start API server: executor saturated", e)
         }
     }
 
     @Synchronized
     fun stop() {
+        generation++
         running = false
-        try {
-            serverSocket?.close()
-        } catch (_: Exception) {
-        }
+        val s = serverSocket
         serverSocket = null
+        runCatching { s?.close() }
+    }
+
+    fun shutdown() {
+        stop()
+        watchdog.shutdownNow()
+        executor.shutdownNow()
+    }
+
+    private fun readLineBounded(input: BufferedInputStream): String? {
+        val buf = ByteArrayOutputStream()
+        var prev = -1
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (buf.size() == 0) null else buf.toString(Charsets.UTF_8.name())
+            }
+            if (b == '\n'.code) {
+                val bytes = buf.toByteArray()
+                val len = if (bytes.isNotEmpty() && bytes.last() == '\r'.code.toByte()) bytes.size - 1 else bytes.size
+                return String(bytes, 0, len, Charsets.UTF_8)
+            }
+            if (buf.size() >= MAX_LINE_BYTES) {
+                throw IllegalArgumentException("Header line too long")
+            }
+            buf.write(b)
+            prev = b
+        }
+    }
+
+    private fun readExactBytes(input: BufferedInputStream, length: Int): ByteArray? {
+        val out = ByteArray(length)
+        var offset = 0
+        while (offset < length) {
+            val read = input.read(out, offset, length - offset)
+            if (read == -1) return null
+            offset += read
+        }
+        return out
     }
 
     private fun handleClient(socket: Socket) {
+        val closeTask = watchdog.schedule(
+            { runCatching { socket.close() } },
+            REQUEST_DEADLINE_MS,
+            TimeUnit.MILLISECONDS
+        )
         socket.use { s ->
             try {
-                s.soTimeout = 5000
-                val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
-                val requestLine = reader.readLine() ?: return
+                s.soTimeout = REQUEST_DEADLINE_MS.toInt()
+                val input = BufferedInputStream(s.getInputStream())
+                val requestLine = readLineBounded(input) ?: return
                 val parts = requestLine.split(" ")
                 if (parts.size < 2) return
                 val method = parts[0].uppercase()
                 val rawPath = parts[1].substringBefore("?")
 
                 var contentLength = 0
+                var authorizationHeader = ""
+                var headerCount = 0
                 while (true) {
-                    val line = reader.readLine() ?: break
+                    val line = readLineBounded(input) ?: break
                     if (line.isEmpty()) break
-                    if (line.startsWith("Content-Length:", ignoreCase = true)) {
-                        contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                    headerCount++
+                    if (headerCount > MAX_HEADERS) {
+                        writeResponse(s.getOutputStream(), 431, "Request Header Fields Too Large", """{"error":"too_many_headers"}""")
+                        return
                     }
-                }
-
-                val body = if (contentLength > 0 && contentLength < 65536) {
-                    val buf = CharArray(contentLength)
-                    val read = reader.read(buf, 0, contentLength)
-                    if (read > 0) String(buf, 0, read) else ""
-                } else {
-                    ""
+                    if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                        contentLength = line.substringAfter(":").trim().toIntOrNull() ?: -1
+                        if (contentLength < 0 || contentLength > MAX_BODY_BYTES) {
+                            writeResponse(s.getOutputStream(), 400, "Bad Request", """{"error":"invalid_content_length"}""")
+                            return
+                        }
+                    } else if (line.startsWith("Authorization:", ignoreCase = true)) {
+                        authorizationHeader = line.substringAfter(":").trim()
+                    }
                 }
 
                 val out = s.getOutputStream()
@@ -94,12 +196,38 @@ class LocalApiServer(
                     return
                 }
 
+                val body = if (contentLength > 0) {
+                    val bytes = readExactBytes(input, contentLength)
+                    if (bytes == null) {
+                        writeResponse(out, 400, "Bad Request", """{"error":"incomplete_body"}""")
+                        return
+                    }
+                    String(bytes, Charsets.UTF_8)
+                } else {
+                    ""
+                }
+
+                // Allow health check unauthenticated; enforce token when configured for all API routes
+                val isHealth = method == "GET" && (rawPath == "/" || rawPath == "/api/v1/health")
+                if (!isHealth && (requireAuth || authToken.isNotEmpty())) {
+                    val provided = authorizationHeader.removePrefix("Bearer ").removePrefix("bearer ").trim()
+                    if (authToken.isEmpty() || provided != authToken) {
+                        writeResponse(out, 401, "Unauthorized", """{"error":"unauthorized"}""")
+                        return
+                    }
+                }
+
                 when ("$method $rawPath") {
                     "GET /", "GET /api/v1/health" -> {
                         writeResponse(out, 200, "OK", """{"ok":true,"platform":"android","port":$currentPort}""")
                     }
                     "GET /api/v1/song", "GET /api/v1/song-info" -> {
-                        writeResponse(out, 200, "OK", getStateJson())
+                        val mapped = mapSongInfoResponse(getStateJson())
+                        if (mapped == null) {
+                            writeResponse(out, 204, "No Content", "")
+                        } else {
+                            writeResponse(out, 200, "OK", mapped)
+                        }
                     }
                     "POST /api/v1/play" -> {
                         onCommand("peard:play", null)
@@ -130,12 +258,30 @@ class LocalApiServer(
                         writeResponse(out, 204, "No Content", "")
                     }
                     "POST /api/v1/seek-to" -> {
-                        val seconds = runCatching { JSONObject(body).optDouble("seconds", 0.0) }.getOrDefault(0.0)
+                        val obj = runCatching { JSONObject(body) }.getOrNull()
+                        if (obj == null || !obj.has("seconds")) {
+                            writeResponse(out, 400, "Bad Request", """{"error":"missing_seconds"}""")
+                            return
+                        }
+                        val seconds = obj.optDouble("seconds", Double.NaN)
+                        if (!seconds.isFinite() || seconds < 0.0) {
+                            writeResponse(out, 400, "Bad Request", """{"error":"invalid_seconds"}""")
+                            return
+                        }
                         onCommand("peard:seek-to", seconds)
                         writeResponse(out, 204, "No Content", "")
                     }
                     "POST /api/v1/volume" -> {
-                        val vol = runCatching { JSONObject(body).optInt("volume", 100) }.getOrDefault(100)
+                        val obj = runCatching { JSONObject(body) }.getOrNull()
+                        if (obj == null || !obj.has("volume")) {
+                            writeResponse(out, 400, "Bad Request", """{"error":"missing_volume"}""")
+                            return
+                        }
+                        val vol = obj.optInt("volume", -1)
+                        if (vol !in 0..100) {
+                            writeResponse(out, 400, "Bad Request", """{"error":"invalid_volume"}""")
+                            return
+                        }
                         onCommand("peard:update-volume", vol)
                         writeResponse(out, 204, "No Content", "")
                     }
@@ -144,8 +290,31 @@ class LocalApiServer(
                     }
                 }
             } catch (_: Exception) {
+            } finally {
+                closeTask.cancel(false)
             }
         }
+    }
+
+    private fun mapSongInfoResponse(rawJson: String): String? {
+        val src = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+        val title = src.optString("title", "")
+        val artist = src.optString("artist", "")
+        val videoId = src.optString("videoId", "")
+        if (title.isBlank() && artist.isBlank() && videoId.isBlank()) return null
+
+        val durationMs = src.optDouble("duration", 0.0)
+        val positionMs = src.optDouble("position", 0.0)
+        val out = JSONObject()
+        out.put("title", title)
+        out.put("artist", artist)
+        out.put("album", src.optString("album", ""))
+        out.put("videoId", videoId)
+        out.put("imageSrc", src.optString("artwork", ""))
+        out.put("isPaused", src.optBoolean("isPaused", true))
+        out.put("songDuration", (durationMs / 1000.0).coerceAtLeast(0.0))
+        out.put("elapsedSeconds", (positionMs / 1000.0).coerceAtLeast(0.0))
+        return out.toString()
     }
 
     private fun writeResponse(out: OutputStream, status: Int, statusText: String, json: String) {
