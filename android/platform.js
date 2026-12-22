@@ -46,7 +46,6 @@ let configState = structuredClone(DEFAULT_CONFIG);
 let lastSongInfo = null;
 let lastNotifiedVideoId = '';
 let lastScrobbledVideoId = '';
-let lastScrobbledElapsed = 0;
 let lastMediaSignature = '';
 let lastSponsorBlockVideoId = '';
 let modalOpen = false;
@@ -141,8 +140,19 @@ function syncNativePluginStates(changedId = null) {
   }
   if (!changedId || changedId === 'api-server') {
     const api = getMergedPluginConfig('api-server');
-    const port = Number(api?.port) || 26538;
+    const rawPort = Number(api?.port);
+    const port =
+      Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535
+        ? rawPort
+        : 26538;
     const enabled = Boolean(api?.enabled);
+    if (enabled && rawPort && port !== rawPort) {
+      showToast?.(`API Android : port hors plage (1024–65535), utilisation de ${port}.`);
+    }
+    const host = String(api?.hostname || '127.0.0.1').trim();
+    if (enabled && host && host !== '127.0.0.1' && host !== 'localhost') {
+      showToast?.('API Android : écoute limitée à 127.0.0.1 (loopback uniquement).');
+    }
     const strategy = api?.authStrategy;
     const requireAuth = strategy !== 'NONE';
     const token = requireAuth ? String(api?.authToken || api?.secret || '') : '';
@@ -190,6 +200,7 @@ function playerResponseToSongInfo(data) {
     imageSrc,
     songDuration,
     elapsedSeconds,
+    mediaType: details.musicVideoType ? String(details.musicVideoType) : '',
     isPaused: video ? video.paused : false,
     url: `https://music.youtube.com/watch?v=${encodeURIComponent(details.videoId)}`,
   };
@@ -230,7 +241,6 @@ function handleSendSideEffects(channel, args) {
       }
       // Reset scrobble suppression for each new playthrough (including repeat-one)
       lastScrobbledVideoId = '';
-      lastScrobbledElapsed = 0;
       if (normalized.videoId !== prevVideoId) {
         maybeSendSongNotification(lastSongInfo);
         maybeScrobbleListenBrainz(lastSongInfo, 'playing_now');
@@ -243,17 +253,7 @@ function handleSendSideEffects(channel, args) {
   if (channel === 'peard:time-changed' && lastSongInfo) {
     const elapsed = Number(args[0]) || 0;
     const duration = Number(lastSongInfo.songDuration) || 0;
-    // Detect natural repeat-one restart (jumped back to <= 2s after passing the scrobble threshold)
-    if (
-      lastScrobbledVideoId === lastSongInfo.videoId &&
-      lastScrobbledElapsed >= Math.min(duration * 0.5, 240) &&
-      elapsed <= 2 &&
-      duration >= 30
-    ) {
-      lastScrobbledVideoId = '';
-    }
     lastSongInfo.elapsedSeconds = elapsed;
-    lastScrobbledElapsed = elapsed;
     if (
       lastSongInfo.videoId &&
       lastSongInfo.videoId !== lastScrobbledVideoId &&
@@ -405,6 +405,16 @@ async function maybeScrobbleListenBrainz(info, listenType) {
   const token = lb?.token || cfg?.listenbrainzToken;
   if (!lb?.enabled || !token || !info?.title || !info?.artist) return;
 
+  // Respect user's scrobbleOtherMedia preference (exclude non-music media when false)
+  if (!cfg.scrobbleOtherMedia && info.mediaType) {
+    const isMusic =
+      info.mediaType === 'MUSIC_VIDEO_TYPE_ATV' ||
+      info.mediaType === 'MUSIC_VIDEO_TYPE_OMV' ||
+      info.mediaType === 'Audio' ||
+      info.mediaType === 'OriginalMusicVideo';
+    if (!isMusic) return;
+  }
+
   const trackMetadata = {
     artist_name: String(info.artist),
     track_name: String(info.title),
@@ -537,6 +547,10 @@ function attachVideoMediaBridge() {
   video.addEventListener('loadedmetadata', sync, { passive: true });
   video.addEventListener('emptied', () => {
     lastMediaSignature = '';
+  }, { passive: true });
+  video.addEventListener('ended', () => {
+    // Only a natural track end resets scrobble suppression (not backward seeks)
+    lastScrobbledVideoId = '';
   }, { passive: true });
   video.addEventListener('seeked', () => pushMediaState(true), { passive: true });
   setInterval(() => {
