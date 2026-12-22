@@ -4,8 +4,9 @@ import { render } from 'solid-js/web';
 import { defaultConfig } from '@/config/defaults';
 import { t } from '@/i18n';
 import {
+  getMenuVideoId,
   isAlbumOrPlaylist,
-  isMusicOrVideoTrack,
+  isPlayerMenu,
 } from '@/plugins/utils/renderer/check';
 import { getSongMenu } from '@/providers/dom-elements';
 import { getSongInfo } from '@/providers/song-info-front';
@@ -27,7 +28,7 @@ const menuObserver = new MutationObserver(() => {
   if (
     !menu ||
     menu.contains(buttonContainer) ||
-    !(isMusicOrVideoTrack() || isAlbumOrPlaylist()) ||
+    !(getMenuVideoId(menu) || isAlbumOrPlaylist(menu)) ||
     !buttonContainer
   ) {
     return;
@@ -42,13 +43,25 @@ export const onRendererLoad = ({
   download = () => {
     const songMenu = getSongMenu();
 
+    if (!songMenu) return;
+
     let videoUrl = songMenu
-      ?.querySelector(
+      .querySelector(
         'ytmusic-menu-navigation-item-renderer[tabindex="0"] #navigation-endpoint',
       )
       ?.getAttribute('href');
 
-    if (!videoUrl && songMenu) {
+    const videoId = getMenuVideoId(songMenu);
+    if (
+      videoId &&
+      !isAlbumOrPlaylist(songMenu) &&
+      !videoUrl?.includes('?playlist=')
+    ) {
+      ipc.invoke('download-song', defaultConfig.url + '/watch?v=' + videoId);
+      return;
+    }
+
+    if (!videoUrl) {
       for (const it of songMenu.querySelectorAll(
         'ytmusic-menu-navigation-item-renderer[tabindex="-1"] #navigation-endpoint',
       )) {
@@ -73,8 +86,10 @@ export const onRendererLoad = ({
         ipc.invoke('download-playlist-request', videoUrl);
         return;
       }
-    } else {
+    } else if (isPlayerMenu(songMenu)) {
       videoUrl = getSongInfo().url || window.location.href;
+    } else {
+      return;
     }
 
     ipc.invoke('download-song', videoUrl);
