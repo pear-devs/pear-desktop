@@ -1067,6 +1067,8 @@ export default createPlugin<
             if (!payload || !player) break;
             const { videoId, index, startAt, sentAt, autoPlay } = payload;
 
+            // Invalidate a pending PREPARE_TRACK so its readiness seek cannot rewind playback.
+            this.prepareGeneration += 1;
             this.releasePreloadHold();
 
             if (videoId && player.getVideoData()?.video_id !== videoId) {
@@ -1207,6 +1209,7 @@ export default createPlugin<
     onStop() {
       this.prepareGeneration += 1;
       this.releasePreloadHold();
+      this.popups.host.showManualCopy('');
       this.preloadCoordinator?.cancel();
       this.lastPreloadedNextId = undefined;
       this.lastTrack = undefined;
