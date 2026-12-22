@@ -44,7 +44,7 @@ export const onRendererLoad = ({
 
     let videoUrl = songMenu
       ?.querySelector(
-        'ytmusic-menu-navigation-item-renderer[tabindex="0"] #navigation-endpoint',
+        'ytmusic-menu-navigation-item-renderer #navigation-endpoint',
       )
       ?.getAttribute('href');
 
@@ -59,25 +59,33 @@ export const onRendererLoad = ({
       }
     }
 
-    if (videoUrl) {
-      if (videoUrl.startsWith('watch?')) {
-        videoUrl = defaultConfig.url + '/' + videoUrl;
-      }
-
-      if (videoUrl.startsWith('podcast/')) {
-        videoUrl =
-          defaultConfig.url + '/watch?' + videoUrl.replace('podcast/', 'v=');
-      }
-
-      if (videoUrl.includes('?playlist=')) {
-        ipc.invoke('download-playlist-request', videoUrl);
-        return;
-      }
-    } else {
-      videoUrl = getSongInfo().url || window.location.href;
+    if (!videoUrl) {
+      const currentUrl = new URL(window.location.href);
+      videoUrl =
+        currentUrl.searchParams.has('list') && !currentUrl.searchParams.has('v')
+          ? currentUrl.href
+          : getSongInfo().url || currentUrl.href;
     }
 
-    ipc.invoke('download-song', videoUrl);
+    if (videoUrl.startsWith('watch?')) {
+      videoUrl = defaultConfig.url + '/' + videoUrl;
+    }
+
+    if (videoUrl.startsWith('podcast/')) {
+      videoUrl =
+        defaultConfig.url + '/watch?' + videoUrl.replace('podcast/', 'v=');
+    }
+
+    const resolvedUrl = new URL(videoUrl, window.location.origin);
+    if (
+      resolvedUrl.searchParams.has('list') &&
+      !resolvedUrl.searchParams.has('v')
+    ) {
+      ipc.invoke('download-playlist-request', resolvedUrl.toString());
+      return;
+    }
+
+    ipc.invoke('download-song', resolvedUrl.toString());
   };
 
   ipc.on('downloader-feedback', (feedback: string) => {
