@@ -62,7 +62,9 @@ export const onRendererLoad = ({
     if (!videoUrl) {
       const currentUrl = new URL(window.location.href);
       videoUrl =
-        currentUrl.searchParams.has('list') && !currentUrl.searchParams.has('v')
+        (currentUrl.searchParams.get('list') ||
+          currentUrl.searchParams.get('playlist')) &&
+        !currentUrl.searchParams.has('v')
           ? currentUrl.href
           : getSongInfo().url || currentUrl.href;
     }
@@ -78,7 +80,8 @@ export const onRendererLoad = ({
 
     const resolvedUrl = new URL(videoUrl, window.location.origin);
     if (
-      resolvedUrl.searchParams.has('list') &&
+      (resolvedUrl.searchParams.get('list') ||
+        resolvedUrl.searchParams.get('playlist')) &&
       !resolvedUrl.searchParams.has('v')
     ) {
       ipc.invoke('download-playlist-request', resolvedUrl.toString());
