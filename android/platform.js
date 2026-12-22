@@ -46,6 +46,7 @@ let configState = structuredClone(DEFAULT_CONFIG);
 let lastSongInfo = null;
 let lastNotifiedVideoId = '';
 let lastScrobbledVideoId = '';
+let trackEndedPendingRestart = false;
 let lastMediaSignature = '';
 let lastSponsorBlockVideoId = '';
 let modalOpen = false;
@@ -140,13 +141,17 @@ function syncNativePluginStates(changedId = null) {
   }
   if (!changedId || changedId === 'api-server') {
     const api = getMergedPluginConfig('api-server');
+    const hasSuppliedPort =
+      api?.port !== undefined &&
+      api?.port !== null &&
+      String(api.port).trim() !== '';
     const rawPort = Number(api?.port);
     const port =
       Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535
         ? rawPort
         : 26538;
     const enabled = Boolean(api?.enabled);
-    if (enabled && rawPort && port !== rawPort) {
+    if (enabled && hasSuppliedPort && port !== rawPort) {
       showToast?.(`API Android : port hors plage (1024–65535), utilisation de ${port}.`);
     }
     const host = String(api?.hostname || '127.0.0.1').trim();
@@ -241,6 +246,7 @@ function handleSendSideEffects(channel, args) {
       }
       // Reset scrobble suppression for each new playthrough (including repeat-one)
       lastScrobbledVideoId = '';
+      trackEndedPendingRestart = false;
       if (normalized.videoId !== prevVideoId) {
         maybeSendSongNotification(lastSongInfo);
         maybeScrobbleListenBrainz(lastSongInfo, 'playing_now');
@@ -254,6 +260,11 @@ function handleSendSideEffects(channel, args) {
     const elapsed = Number(args[0]) || 0;
     const duration = Number(lastSongInfo.songDuration) || 0;
     lastSongInfo.elapsedSeconds = elapsed;
+    if (trackEndedPendingRestart && elapsed <= 2) {
+      // Genuine restart after track ended (cannot be triggered by late post-end progress or backward seeks)
+      trackEndedPendingRestart = false;
+      lastScrobbledVideoId = '';
+    }
     if (
       lastSongInfo.videoId &&
       lastSongInfo.videoId !== lastScrobbledVideoId &&
@@ -549,8 +560,8 @@ function attachVideoMediaBridge() {
     lastMediaSignature = '';
   }, { passive: true });
   video.addEventListener('ended', () => {
-    // Only a natural track end resets scrobble suppression (not backward seeks)
-    lastScrobbledVideoId = '';
+    // Wait for playback to actually restart near 0s before clearing scrobble suppression
+    trackEndedPendingRestart = true;
   }, { passive: true });
   video.addEventListener('seeked', () => pushMediaState(true), { passive: true });
   setInterval(() => {
