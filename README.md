@@ -2,6 +2,9 @@
 
 A Windows desktop app for playing YouTube Music, maintained as a fork of Pear Desktop with its own builds and updates.
 
+<img src="https://img.shields.io/badge/platform-Windows--64bit-2b3137?logo=Windows&logoColor=white" alt="Platform" />
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT" /></a>
+
 ![pear-slowed-reverb playing a track in YouTube Music on Windows](web/screenshot.png)
 
 ## Quickstart
