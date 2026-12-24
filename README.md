@@ -1,3 +1,5 @@
+> **Fork note:** This repository is a maintained fork of [pear-devs/pear-desktop](https://github.com/pear-devs/pear-desktop). It keeps its own Windows release pipeline and updater, and carries dependency fixes on top of upstream's plugin set. Upstream's MIT licence and copyright stay untouched.
+
 <h1 align="center">pear-slowed-reverb</h1>
 
 <p align="center"><strong>Play YouTube Music on Windows with a maintained Pear Desktop fork that ships its own builds and updates.</strong></p>
