@@ -1,71 +1,59 @@
-> **Fork note:** This repository is a maintained fork of [pear-devs/pear-desktop](https://github.com/pear-devs/pear-desktop). It keeps its own Windows release pipeline and updater, and carries dependency fixes on top of upstream's plugin set. Upstream's MIT licence and copyright stay untouched.
+# pear-slowed-reverb
 
-<h1 align="center">pear-slowed-reverb</h1>
+A Windows desktop app for playing YouTube Music, maintained as a fork of Pear Desktop with its own builds and updates.
 
-<p align="center"><strong>Play YouTube Music on Windows with a maintained Pear Desktop fork that ships its own builds and updates.</strong></p>
+![pear-slowed-reverb playing a track in YouTube Music on Windows](web/screenshot.png)
 
-<p align="center">
-  <img src="https://img.shields.io/badge/platform-Windows--64bit-2b3137?logo=Windows&logoColor=white" alt="Platform" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT" /></a>
-</p>
+## Quickstart
 
-<p align="center">
-  <img src="web/screenshot.png" width="720" alt="pear-slowed-reverb playing a track in YouTube Music on Windows" />
-</p>
+Needs Node >= 22 and pnpm >= 12 (see `engines` in `package.json`), on Windows. Versions verified on the rewrite host were:
 
-## Why pear-slowed-reverb
+```text
+$ node --version
+v26.15.1
+$ pnpm --version
+12.30.1
+```
 
-This is a maintained fork of [pear-devs/pear-desktop](https://github.com/pear-devs/pear-desktop). Its release pipeline and updater point at this repository, so Windows builds and their updates come from here rather than upstream. The fork keeps up with upstream's plugin set and carries dependency fixes on top. Upstream's MIT licence and copyright stay untouched.
-
-- **Own release channel.** The Windows installer is built and published from this repo, not from upstream.
-- **Current dependencies.** Production advisories that affect the build are gated here even when upstream's backlog leaves them open.
-- **Plugins intact.** The full upstream plugin set ships in the fork.
-
-## Install
-
-Download `YouTube-Music-Setup-3.12.3.exe` from the [latest release](https://github.com/nathwn12/pear-slowed-reverb/releases/latest) and run it. The installer targets Windows x64. SmartScreen may warn because the build is not signed by a recognised publisher; that is expected for an independent build.
-
-This fork keeps one rolling release: its tag is `v` plus the version in `package.json`, and a version bump moves that tag and overwrites its assets instead of creating a new release.
-Older tags are upstream history, not broken releases of this fork.
-
-### Offline or pinned
-
-To pin this version, keep the named installer asset. To build from source, use Node 24 and pnpm 11:
+Build the Windows x64 installer from source in three commands:
 
 ```bash
 git clone https://github.com/nathwn12/pear-slowed-reverb.git
-cd pear-slowed-reverb
-pnpm install --frozen-lockfile
-pnpm dist:win:x64
+pnpm --dir pear-slowed-reverb install --frozen-lockfile
+pnpm --dir pear-slowed-reverb run dist:win:x64
 ```
+
+Collect the built files from the `pack` folder. The installer is named `YouTube-Music-Setup-3.12.4.exe`: the `artifactName` pattern in `electron-builder.yml` with the `version` from `package.json`. Run it to install. SmartScreen may warn because the build is not signed by a recognised publisher; that is expected for an independent build.
+
+When a release is published, the same installer is attached under [Releases](https://github.com/nathwn12/pear-slowed-reverb/releases), and the in-app updater, which points at this repository in `electron-builder.yml`, offers it from there.
 
 ## Use it
 
-Open the app and sign in with your YouTube account. Playback, library and search work as in Pear Desktop.
+Open the app and sign in with your YouTube account. Playback, library, and search work as in Pear Desktop.
 
-- Enable a player plugin under Options ▸ Plugins; each plugin carries its own settings there.
-- Load a CSS theme under Options ▸ Visual Tweaks ▸ Themes.
-- If the menu is hidden, press <kbd>Alt</kbd> (or the backtick key with the in-app-menu plugin) to reveal it.
-- Update checks point at this fork's releases, so a new version is offered from here.
+- Turn on a player plugin under **Options ▸ Plugins**; each plugin has its own settings there.
+- Load a CSS theme under **Options ▸ Visual Tweaks ▸ Themes**.
+- If the menu is hidden, press <kbd>Alt</kbd> to reveal it (or the backtick key with the in-app-menu plugin).
 
-## Configure it
-
-There is no central config file. Each plugin exposes its own toggles under Options ▸ Plugins, and themes are CSS files in the themes folder. The two settings changed most often:
+There is no central config file. Each plugin exposes its own toggles under Options, and themes are CSS files. The two settings changed most often:
 
 | Setting | Where | Default |
 | --- | --- | --- |
 | Hide Menu | Options ▸ Visual Tweaks | off — press <kbd>Alt</kbd> to reveal the menu when on |
 | Themes | Options ▸ Visual Tweaks ▸ Themes | the built-in theme; add CSS files to switch |
 
-Upstream's plugin documentation applies to the rest of the plugin set.
+## Why this fork
 
-## Requirements
+This repository is a maintained fork of [pear-devs/pear-desktop](https://github.com/pear-devs/pear-desktop). Upstream's MIT licence and copyright stay untouched; see [LICENSE](LICENSE).
 
-- Windows 10 or 11, x64. The released installer is Windows x64 only.
-- A YouTube account for sign-in.
-- To build from source: Node 24, pnpm 11 and the Windows build tools used by upstream's `electron-builder` step.
+- **Own release channel.** `electron-builder.yml` publishes to `nathwn12/pear-slowed-reverb`, so Windows builds and their updates come from here rather than upstream.
+- **Upstream plugins intact.** The fork keeps upstream's plugin system, so plugins are enabled the same way as upstream: under Options ▸ Plugins.
+- **Windows x64 installer.** The `dist:win:x64` script builds the x64 installer (`nsis-web` target in `electron-builder.yml`).
 
 ## Development
+
+<details>
+<summary>Checks, tests, and layout</summary>
 
 ```bash
 pnpm install --frozen-lockfile
@@ -74,17 +62,19 @@ pnpm test
 pnpm dist:win:x64
 ```
 
-`pnpm check` runs oxlint, the formatter check and the TypeScript check; `pnpm test` runs the Playwright suite. The build produces the Windows x64 installer under `dist\`.
+`pnpm check` runs oxlint, the formatter check, and the TypeScript check. `pnpm test` runs the Playwright suite: an app-launch test plus a README build-output contract test. Source lives in `src/`, tests in `tests/`, and install troubleshooting in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
-## Status
+</details>
 
-**Unverified** — as-is, use at your own risk.
+## Status and links
 
-## Links
+Unverified — as-is, use at your own risk, under the MIT licence in [LICENSE](LICENSE).
 
 - [Issues](https://github.com/nathwn12/pear-slowed-reverb/issues)
 - [Releases](https://github.com/nathwn12/pear-slowed-reverb/releases)
 - [Upstream: pear-devs/pear-desktop](https://github.com/pear-devs/pear-desktop)
 - [MIT](LICENSE)
 
-<p align="center"><sub>Built by nathwn12</sub></p>
+Original project by th-ch; this fork is maintained by nathwn12.
+
+README rewritten for clarity on 2026-12-24 (readme-law); original project: https://github.com/pear-devs/pear-desktop — see LICENSE above.
