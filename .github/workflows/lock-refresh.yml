@@ -100,7 +100,7 @@ jobs:
         if: steps.lockinfo.outputs.safe == 'true' && steps.lockinfo.outputs.pnpm == 'true'
         uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
         with:
-          version: 11
+          version: 12
 
       - name: Set up Rust toolchain
         if: steps.lockinfo.outputs.safe == 'true' && steps.lockinfo.outputs.cargo == 'true'

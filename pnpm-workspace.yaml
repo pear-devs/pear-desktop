@@ -14,6 +14,7 @@ overrides:
   '@electron/universal': 3.0.6
   '@babel/runtime': 8.1.2
   '@xmldom/xmldom@<0.8.12': 0.8.15
+  'minimatch@>=10.0.0 <11.0.10': 11.0.13
 patchedDependencies:
   vudio@2.1.1: patches/vudio@2.1.1.patch
   '@malept/flatpak-bundler@0.4.0': patches/@malept__flatpak-bundler@0.4.0.patch
