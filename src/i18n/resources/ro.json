@@ -323,6 +323,10 @@
             },
             "enable-https": {
               "label": "Activează HTTPS"
+            },
+            "key": {
+              "dialogTitle": "Selectați fișierul cheii private HTTPS",
+              "label": "Fișier cheie privată (.key/.pem)"
             }
           }
         },
@@ -402,8 +406,10 @@
       }
     },
     "clock": {
+      "description": "Adăugati un ceas pe bara de navigație",
       "menu": {
         "format": {
+          "display-seconds": "Afișați secunde",
           "label": "Format"
         }
       },
@@ -919,7 +925,8 @@
             "acrylic": "Acrilic",
             "mica": "Efect mica",
             "none": "Niciunul",
-            "tabbed": "Cu file"
+            "tabbed": "Cu file",
+            "window": "Fereastră"
           }
         }
       },
