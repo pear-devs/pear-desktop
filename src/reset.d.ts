@@ -14,6 +14,7 @@ declare global {
   }
 
   interface DocumentEventMap {
+    'peard:audio-source-created': CustomEvent<Compressor & { mediaElement: HTMLMediaElement }>;
     'peard:audio-can-play': CustomEvent<Compressor>;
     'videodatachange': CustomEvent<VideoDataChanged>;
   }
