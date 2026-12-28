@@ -1,3 +1,4 @@
+import type { LyricsLanguage } from './lyrics-language';
 import type { ProviderName } from './providers';
 import type { SongInfo } from '@/providers/song-info';
 
@@ -35,6 +36,11 @@ export interface LyricResult {
 
   lyrics?: string;
   lines?: LineLyrics[];
+
+  /** Detected language of the returned lyrics */
+  language?: LyricsLanguage;
+  /** Languages found among all matching results */
+  languages?: LyricsLanguage[];
 }
 
 // prettier-ignore

@@ -758,9 +758,18 @@ app.whenReady().then(async () => {
         scriptSrc.getAttribute('src')!,
       );
       const scriptString = fs.readFileSync(scriptPath, 'utf-8');
+      // CSS imported by the renderer (e.g. mdui's theme) is extracted to its
+      // own file in production builds, so it has to be injected as well
+      const cssString = indexHTML
+        .querySelectorAll('link[rel="stylesheet"]')
+        .map((link) => link.getAttribute('href'))
+        .filter((href): href is string => !!href)
+        .map((href) => fs.readFileSync(path.join(rendererPath, href), 'utf-8'))
+        .join('\n');
       event.returnValue = [
         url.pathToFileURL(scriptPath).toString(),
         scriptString + ';0',
+        cssString,
       ];
     }
   });
