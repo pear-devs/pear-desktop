@@ -40,6 +40,7 @@ import {
 } from '@/providers/song-info';
 import { LoggerPrefix } from '@/utils';
 
+import { getOptionalCover } from './cover';
 import {
   cropMaxWidth,
   getFolder,
@@ -640,7 +641,10 @@ async function writeID3(
       tags.album = metadata.album;
     }
 
-    const coverBuffer = await getCoverBuffer(metadata.imageSrc ?? '');
+    const coverBuffer = await getOptionalCover(
+      metadata.imageSrc,
+      getCoverBuffer,
+    );
     if (coverBuffer) {
       tags.image = {
         mime: 'image/png',
