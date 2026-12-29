@@ -83,6 +83,10 @@ export const setUpTray = (app: Electron.App, win: Electron.BrowserWindow) => {
     } else if (win.isVisible()) {
       win.hide();
       app.dock?.hide();
+    } else if (config.get('window-maximized')) {
+      win.show();
+      win.maximize();
+      app.dock?.show();
     } else {
       win.show();
       app.dock?.show();
@@ -111,7 +115,10 @@ export const setUpTray = (app: Electron.App, win: Electron.BrowserWindow) => {
     {
       label: t('main.tray.show'),
       click() {
-        win.show();
+        if (config.get('window-maximized')) {
+          win.show();
+          win.maximize();
+        } else win.show();
         app.dock?.show();
       },
     },
