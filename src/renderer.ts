@@ -313,6 +313,8 @@ async function onApiLoaded() {
   const audioContext = new AudioContext();
   const audioSource = audioContext.createMediaElementSource(video);
   audioSource.connect(audioContext.destination);
+  // Plugins attach their own analysers to this graph
+  window.peardAudio = { audioContext, audioSource };
 
   for (const [id, plugin] of Object.entries(getAllLoadedRendererPlugins())) {
     if (typeof plugin.renderer !== 'function') {
