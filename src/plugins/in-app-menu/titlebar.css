@@ -90,9 +90,23 @@ html {
   scrollbar-color: unset;
 }
 
-/* fixes scrollbar lagging behind in large playlists */
-ytmusic-browse-response .ytmusic-responsive-list-item-renderer {
+/* Promote each row once. The class with the same name matches its children. */
+ytmusic-browse-response ytmusic-responsive-list-item-renderer {
   will-change: transform;
+}
+
+/* YouTube Music sets an explicit height on each row, even when skipped. */
+ytmusic-playlist-shelf-renderer ytmusic-responsive-list-item-renderer {
+  content-visibility: auto;
+}
+
+/* The inner scroller clips YouTube Music's preload area. Extend the automatic
+   loader by one viewport without moving the spinner or covering track controls. */
+ytmusic-playlist-shelf-renderer
+  ytmusic-continuation-item-renderer:has(> #button[hidden]) {
+  margin-block-start: -100vh;
+  padding-block-start: 100vh;
+  pointer-events: none;
 }
 
 /* fix fullscreen style */
