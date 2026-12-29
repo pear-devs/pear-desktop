@@ -1,6 +1,6 @@
-import { deepmerge } from 'deepmerge-ts';
 import { rendererPlugins } from 'virtual:plugins';
 
+import { deepmerge } from '@/config/merge';
 import { t } from '@/i18n';
 import { LoggerPrefix, startPlugin, stopPlugin } from '@/utils';
 

@@ -30,6 +30,44 @@ ytmusic-app-layout.pip ytmusic-player-expanding-menu {
   -webkit-app-region: drag !important;
 }
 
+/* keep the player bar visible and above the picture (YouTube Music hides it
+   and stacks it under the player page in fullscreen) */
+ytmusic-app-layout.pip > ytmusic-player-bar {
+  visibility: visible !important;
+  opacity: 1 !important;
+  z-index: 10 !important;
+}
+
+/* the narrow player bar hides #right-controls, which holds the exit button:
+   show only that button, at the bottom left of the mini player */
+ytmusic-app-layout.pip > ytmusic-player-bar #right-controls {
+  display: block !important;
+  width: 0 !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  overflow: visible !important;
+}
+
+ytmusic-app-layout.pip
+  > ytmusic-player-bar
+  #right-controls
+  > :not(.exit-fullscreen-button) {
+  display: none !important;
+}
+
+ytmusic-app-layout.pip
+  > ytmusic-player-bar
+  #right-controls
+  > .exit-fullscreen-button {
+  position: fixed !important;
+  left: 12px !important;
+  right: auto !important;
+  top: auto !important;
+  bottom: 16px !important;
+  margin: 0 !important;
+}
+
 /* remove info, thumbnail and menu from player-bar */
 ytmusic-app-layout.pip ytmusic-player-bar .content-info-wrapper,
 ytmusic-app-layout.pip ytmusic-player-bar .thumbnail-image-wrapper,
