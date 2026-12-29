@@ -47,7 +47,7 @@ export const setUpTray = (app: Electron.App, win: Electron.BrowserWindow) => {
     return;
   }
 
-  const { playPause, next, previous } = getSongControls(win);
+  const { playPause, next, previous, like, dislike } = getSongControls(win);
 
   const pixelRatio = is.windows()
     ? screen.getPrimaryDisplay().scaleFactor || 1
@@ -108,6 +108,16 @@ export const setUpTray = (app: Electron.App, win: Electron.BrowserWindow) => {
         previous();
       },
     },
+    { type: 'separator' },
+    {
+      label: t('main.tray.like'),
+      click: like,
+    },
+    {
+      label: t('main.tray.dislike'),
+      click: dislike,
+    },
+    { type: 'separator' },
     {
       label: t('main.tray.show'),
       click() {
