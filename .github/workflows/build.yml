@@ -72,6 +72,11 @@ jobs:
           sudo flatpak install -y flathub org.freedesktop.Platform/x86_64/24.08
           sudo flatpak install -y flathub org.freedesktop.Sdk/x86_64/24.08
           sudo flatpak install -y flathub org.electronjs.Electron2.BaseApp/x86_64/24.08
+          # arm64 Flatpak: the aarch64 runtimes run under QEMU on the x64 runner
+          sudo apt install -y qemu-user-binfmt
+          sudo flatpak install -y flathub org.freedesktop.Platform/aarch64/24.08
+          sudo flatpak install -y flathub org.freedesktop.Sdk/aarch64/24.08
+          sudo flatpak install -y flathub org.electronjs.Electron2.BaseApp/aarch64/24.08
           pnpm release:linux
 
       - name: Build and release on Windows
