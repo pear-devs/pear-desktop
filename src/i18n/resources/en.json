@@ -424,7 +424,9 @@
     "crossfade": {
       "description": "Crossfade between songs",
       "menu": {
-        "advanced": "Advanced"
+        "advanced": "Advanced",
+        "disable-on-skip": "Don't crossfade on skipped songs",
+        "disable-same-album": "Don't crossfade songs from the same album"
       },
       "name": "Crossfade [Beta]",
       "prompt": {
