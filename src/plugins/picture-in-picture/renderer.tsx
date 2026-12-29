@@ -59,8 +59,6 @@ export const onPlayerApiReady = async (
   const exitFullScreenButton = document.querySelector<HTMLButtonElement>(
     '.exit-fullscreen-button',
   );
-  const getPlayMinimizeButton = () =>
-    document.querySelector('.player-minimize-button');
   const appLayout = document.querySelector<HTMLElement>('ytmusic-app-layout');
   const expandMenu = document.querySelector<HTMLElement>('#expanding-menu');
   const middleControls =
@@ -93,10 +91,6 @@ export const onPlayerApiReady = async (
     if (exitFullScreenButton && player) {
       if (isPip) {
         exitFullScreenButton?.addEventListener('click', pipClickEventListener);
-        getPlayMinimizeButton()?.removeEventListener(
-          'click',
-          pipClickEventListener,
-        );
         player.onDoubleClick = () => {};
 
         expandMenu?.addEventListener('mouseleave', mouseLeaveEventListener);
@@ -116,10 +110,6 @@ export const onPlayerApiReady = async (
           'click',
           pipClickEventListener,
         );
-        getPlayMinimizeButton()?.addEventListener(
-          'click',
-          pipClickEventListener,
-        );
         player.onDoubleClick = onPlayerDblClick;
         expandMenu?.removeEventListener('mouseleave', mouseLeaveEventListener);
         exitFullScreenButton.click();
@@ -136,7 +126,22 @@ export const onPlayerApiReady = async (
     }
   });
 
-  getPlayMinimizeButton()?.addEventListener('click', pipClickEventListener);
+  // YouTube Music re-renders the "open mini player" button, so a listener
+  // attached to the element found at startup stops working after the first
+  // round trip. Listen on the document instead and match the button there.
+  document.addEventListener(
+    'click',
+    (e) => {
+      const target = e.target as Element | null;
+      if (
+        target?.closest('.player-minimize-button') &&
+        !appLayout?.classList.contains('pip')
+      ) {
+        pipClickEventListener(e);
+      }
+    },
+    true,
+  );
 
   const pipButtonContainer = document.createElement('div');
   pipButtonContainer.classList.add(
