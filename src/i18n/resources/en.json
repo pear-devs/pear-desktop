@@ -728,6 +728,28 @@
         "button": "Speed"
       }
     },
+    "player-modes": {
+      "button": {
+        "clean": {
+          "off": "Enter clean mode",
+          "on": "Exit clean mode"
+        },
+        "karaoke": {
+          "off": "Turn on karaoke mode",
+          "on": "Turn off karaoke mode"
+        }
+      },
+      "description": "Hides the player chrome or turns the track page into a full-width lyrics screen",
+      "exit": {
+        "title": "Exit clean mode"
+      },
+      "menu": {
+        "clean": "Clean mode",
+        "clean-hides-title-bar": "Also hide the window title bar in clean mode",
+        "karaoke": "Karaoke mode"
+      },
+      "name": "Player modes"
+    },
     "precise-volume": {
       "description": "Control the volume precisely using mousewheel/hotkeys, with a custom HUD and customizable volume steps",
       "menu": {
