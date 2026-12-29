@@ -850,6 +850,10 @@
             "tooltip": "No preferred provider"
           }
         },
+        "providers": {
+          "label": "Providers",
+          "tooltip": "Enable or disable lyrics providers"
+        },
         "default-text-string": {
           "label": "Default character between lyrics",
           "tooltip": "Choose the default character to use for the gap between lyrics"

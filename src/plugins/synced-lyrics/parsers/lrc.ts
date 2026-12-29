@@ -11,43 +11,55 @@ interface LRCLine {
   words: { timeInMs: number; word: string }[];
 }
 
-interface LRC {
+interface ParsedLRC {
   tags: LRCTag[];
   lines: LRCLine[];
 }
 
 const tagRegex = /^\[(?<tag>\w+):\s*(?<value>.+?)\s*\]$/;
 // prettier-ignore
-const timestampRegex = /^\[(?<minutes>\d+):(?<seconds>\d+)\.(?<centiseconds>\d+)\]/m;
+const timestampRegex = /^\[(?<minutes>\d+):(?<seconds>\d+)(?:[.:](?<centiseconds>\d+))?\]/m;
 
 // prettier-ignore
 const wordRegex = /<(?<minutes>\d+):(?<seconds>\d+)\.(?<centiseconds>\d+)> *(?<word>\w+)/g;
 
+const formatLrcTime = (timeInMs: number): string => {
+  const totalSeconds = Math.floor(timeInMs / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  const centiseconds = Math.floor((timeInMs % 1000) / 10);
+
+  return `${minutes.toString().padStart(2, '0')}:${seconds
+    .toString()
+    .padStart(2, '0')}:${centiseconds.toString().padStart(2, '0')}`;
+};
+
 export const LRC = {
-  parse: (text: string): LRC => {
-    const lrc: LRC = {
+  parse: (text: string): ParsedLRC => {
+    const lrc: ParsedLRC = {
       tags: [],
       lines: [],
     };
 
     let offset = 0;
 
-    for (let line of text.split('\n')) {
+    for (let line of text.replace(/^\uFEFF/, '').split('\n')) {
       line = line.trim();
       if (!line.startsWith('[')) continue;
 
       const timestamps = [];
-      let match: Record<string, string> | undefined;
+      let match: Record<string, string | undefined> | undefined;
       while ((match = line.match(timestampRegex)?.groups)) {
-        const { minutes, seconds, centiseconds } = match;
-        const milliseconds = match.centiseconds.padEnd(3, '0');
-        const timeInMs =
-          ((parseInt(minutes) * 60) * 1000) +
-          (parseInt(seconds) * 1000) +
-          parseInt(milliseconds);
+        const minutes = match.minutes!;
+        const seconds = match.seconds!;
+        const centiseconds = match.centiseconds ?? '00';
+        const milliseconds = centiseconds.padEnd(3, '0').slice(0, 3);
+        const minutesMs = parseInt(minutes, 10) * 60_000;
+        const secondsMs = parseInt(seconds, 10) * 1000;
+        const timeInMs = minutesMs + secondsMs + parseInt(milliseconds, 10);
 
         timestamps.push({
-          time: `${minutes}:${seconds}:${centiseconds}`,
+          time: `${minutes.padStart(2, '0')}:${seconds.padStart(2, '0')}:${centiseconds.padEnd(2, '0').slice(0, 2)}`,
           timeInMs,
         });
 
@@ -58,7 +70,10 @@ export const LRC = {
         const tag = line.match(tagRegex)?.groups;
         if (tag) {
           if (tag.tag === 'offset') {
-            offset = parseInt(tag.value);
+            const parsedOffset = parseInt(tag.value, 10);
+            if (!Number.isNaN(parsedOffset)) {
+              offset = parsedOffset;
+            }
             continue;
           }
 
@@ -70,27 +85,26 @@ export const LRC = {
         continue;
       }
 
-      let text = line.trim();
-      const words = Array.from(text.matchAll(wordRegex), ({ groups }) => {
+      let lineText = line.trim();
+      const words = Array.from(lineText.matchAll(wordRegex), ({ groups }) => {
         const { minutes, seconds, centiseconds, word } = groups!;
-        const milliseconds = centiseconds.padEnd(3, '0');
-        const timeInMs =
-          ((parseInt(minutes) * 60) * 1000) +
-          (parseInt(seconds) * 1000) +
-          parseInt(milliseconds);
+        const milliseconds = centiseconds.padEnd(3, '0').slice(0, 3);
+        const minutesMs = parseInt(minutes, 10) * 60_000;
+        const secondsMs = parseInt(seconds, 10) * 1000;
+        const timeInMs = minutesMs + secondsMs + parseInt(milliseconds, 10);
 
         return { timeInMs, word };
       });
 
       if (words.length) {
-        text = words.map(({ word }) => word).join(' ');
+        lineText = words.map(({ word }) => word).join(' ');
       }
 
       for (const { time, timeInMs } of timestamps) {
         lrc.lines.push({
           time,
           timeInMs,
-          text,
+          text: lineText,
           words,
           duration: Infinity,
         });
@@ -98,11 +112,23 @@ export const LRC = {
     }
 
     lrc.lines.sort(({ timeInMs: timeA }, { timeInMs: timeB }) => timeA - timeB);
+
+    if (offset !== 0) {
+      for (const line of lrc.lines) {
+        line.timeInMs = Math.max(0, line.timeInMs + offset);
+        line.time = formatLrcTime(line.timeInMs);
+        for (const word of line.words) {
+          word.timeInMs = Math.max(0, word.timeInMs + offset);
+        }
+      }
+      lrc.lines.sort(
+        ({ timeInMs: timeA }, { timeInMs: timeB }) => timeA - timeB,
+      );
+    }
+
     for (let i = 0; i < lrc.lines.length; i++) {
       const current = lrc.lines[i];
       const next = lrc.lines[i + 1];
-
-      current.timeInMs += offset;
 
       if (next) {
         current.duration = next.timeInMs - current.timeInMs;

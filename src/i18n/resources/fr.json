@@ -898,6 +898,10 @@
           },
           "tooltip": "Choisissez le fournisseur à utiliser par défaut"
         },
+        "providers": {
+          "label": "Fournisseurs",
+          "tooltip": "Activer ou désactiver les fournisseurs de paroles"
+        },
         "romanization": {
           "label": "Romaniser les paroles",
           "tooltip": "Si les paroles sont dans une autre langue, essayez de les afficher dans une version latine."
