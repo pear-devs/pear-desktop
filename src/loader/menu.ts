@@ -1,7 +1,7 @@
-import { deepmerge } from 'deepmerge-ts';
 import { allPlugins } from 'virtual:plugins';
 
 import * as config from '@/config';
+import { deepmerge } from '@/config/merge';
 import { t } from '@/i18n';
 import { setApplicationMenu } from '@/menu';
 import { LoggerPrefix } from '@/utils';

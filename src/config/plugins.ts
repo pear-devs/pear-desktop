@@ -1,8 +1,8 @@
-import { deepmerge } from 'deepmerge-ts';
 import { allPlugins } from 'virtual:plugins';
 
 import { restart } from '@/providers/app-controls';
 
+import { deepmerge } from './merge';
 import { store } from './store';
 
 import type { PluginConfig } from '@/types/plugins';

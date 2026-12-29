@@ -1,14 +1,9 @@
-import { deepmergeCustom } from 'deepmerge-ts';
-
 import { restart } from '@/providers/app-controls';
 
+import { deepmerge } from './merge';
 import { store, type IStore } from './store';
 
 import type { defaultConfig } from './defaults';
-
-const deepmerge = deepmergeCustom({
-  mergeArrays: false,
-});
 
 export { defaultConfig } from './defaults';
 export * as plugins from './plugins';
