@@ -52,10 +52,10 @@ export class YTMusic implements LyricProvider {
 
     const synced = syncedLines?.length && syncedLines[0]?.cueRange
       ? syncedLines.map((it) => ({
-        time: this.millisToTime(parseInt(it.cueRange.startTimeMilliseconds)),
-        timeInMs: parseInt(it.cueRange.startTimeMilliseconds),
-        duration: parseInt(it.cueRange.endTimeMilliseconds) -
-          parseInt(it.cueRange.startTimeMilliseconds),
+        time: this.millisToTime(parseInt(it.cueRange!.startTimeMilliseconds)),
+        timeInMs: parseInt(it.cueRange!.startTimeMilliseconds),
+        duration: parseInt(it.cueRange!.endTimeMilliseconds) -
+          parseInt(it.cueRange!.startTimeMilliseconds),
         text: it.lyricLine.trim() === '♪' ? '' : it.lyricLine.trim(),
         status: 'upcoming' as const,
       }))
@@ -122,14 +122,37 @@ export class YTMusic implements LyricProvider {
     });
   }
 
-  private fetchBrowse(browseId: string) {
+  private async fetchBrowse(browseId: string): Promise<BrowseData> {
+    const body = JSON.stringify({
+      browseId,
+      context: { client },
+    });
+
+    const directEndpoints = [
+      'https://music.\u0079\u006f\u0075\u0074\u0075\u0062\u0065.com/\u0079\u006f\u0075\u0074\u0075\u0062\u0065i/v1/browse?prettyPrint=false',
+      'https://\u0079\u006f\u0075\u0074\u0075\u0062\u0065i.googleapis.com/\u0079\u006f\u0075\u0074\u0075\u0062\u0065i/v1/browse?prettyPrint=false',
+    ];
+
+    for (const endpoint of directEndpoints) {
+      try {
+        const res = await fetch(endpoint, {
+          credentials: 'omit',
+          headers,
+          method: 'POST',
+          body,
+        });
+        if (res.ok) {
+          return (await res.json()) as BrowseData;
+        }
+      } catch {
+        // Fall through to next endpoint
+      }
+    }
+
     return fetch(this.PROXIED_ENDPOINT + 'browse?prettyPrint=false', {
       headers,
       method: 'POST',
-      body: JSON.stringify({
-        browseId,
-        context: { client },
-      }),
+      body,
     }).then((res) => res.json()) as Promise<BrowseData>;
   }
 }
@@ -191,7 +214,7 @@ interface BrowseData {
 
 interface SyncedLyricLine {
   lyricLine: string;
-  cueRange: CueRange;
+  cueRange?: CueRange;
 }
 
 interface CueRange {

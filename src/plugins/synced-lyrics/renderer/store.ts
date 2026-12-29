@@ -5,8 +5,10 @@ import { getSongInfo } from '@/providers/song-info-front';
 
 import { reactiveOwner } from './reactive-root';
 
+import { alignLyricsToTimestamps, hasBrokenSpacing } from '../parsers/align';
 import {
   type ProviderName,
+  ProviderNames,
   providerNames,
   type ProviderState,
 } from '../providers';
@@ -139,6 +141,41 @@ export const fetchLyrics = (info: SongInfo) => {
   }
 
   Promise.allSettled(tasks).then(() => {
+    const ytData = cache.data[ProviderNames.YTMusic]?.data;
+    const lrcData = cache.data[ProviderNames.LRCLib]?.data;
+
+    if (ytData && !ytData.lines && ytData.lyrics && lrcData?.lines?.length) {
+      const aligned = alignLyricsToTimestamps(ytData.lyrics, lrcData.lines);
+      if (aligned) {
+        ytData.lines = aligned;
+        if (getSongInfo().videoId === info.videoId) {
+          setLyricsStore('lyrics', (old) => ({
+            ...old,
+            [ProviderNames.YTMusic]: {
+              state: 'done',
+              data: { ...ytData },
+              error: null,
+            },
+          }));
+        }
+
+        const lrcCombined = lrcData.lines.map((line) => line.text).join(' ');
+        if (hasBrokenSpacing(lrcCombined) && !hasBrokenSpacing(ytData.lyrics)) {
+          lrcData.lines = aligned.map((line) => ({ ...line }));
+          if (getSongInfo().videoId === info.videoId) {
+            setLyricsStore('lyrics', (old) => ({
+              ...old,
+              [ProviderNames.LRCLib]: {
+                state: 'done',
+                data: { ...lrcData },
+                error: null,
+              },
+            }));
+          }
+        }
+      }
+    }
+
     cache.state = 'done';
     searchCache.set(info.videoId, cache);
   });
@@ -161,10 +198,26 @@ export const retrySearch = (provider: ProviderName, info: SongInfo) => {
   providers[provider]
     .search(info)
     .then((res) => {
+      let nextRes = res;
+      if (
+        provider === ProviderNames.YTMusic &&
+        nextRes &&
+        !nextRes.lines &&
+        nextRes.lyrics
+      ) {
+        const lrcLines = lyricsStore.lyrics[ProviderNames.LRCLib]?.data?.lines;
+        if (lrcLines?.length) {
+          const aligned = alignLyricsToTimestamps(nextRes.lyrics, lrcLines);
+          if (aligned) {
+            nextRes = { ...nextRes, lines: aligned };
+          }
+        }
+      }
+
       setLyricsStore('lyrics', (old) => {
         return {
           ...old,
-          [provider]: { state: 'done', data: res, error: null },
+          [provider]: { state: 'done', data: nextRes, error: null },
         };
       });
     })

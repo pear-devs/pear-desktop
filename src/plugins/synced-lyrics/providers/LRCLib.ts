@@ -1,5 +1,6 @@
 import { jaroWinkler } from '@skyra/jaro-winkler';
 
+import { hasBrokenSpacing } from '../parsers/align';
 import { LRC } from '../parsers/lrc';
 import { config } from '../renderer/renderer';
 
@@ -135,11 +136,33 @@ export class LRCLib implements LyricProvider {
       filteredResults.push(item);
     }
 
-    filteredResults.sort(({ duration: durationA }, { duration: durationB }) => {
-      const left = Math.abs(durationA - songDuration);
-      const right = Math.abs(durationB - songDuration);
+    filteredResults.sort((a, b) => {
+      const aValid =
+        Math.abs(a.duration - songDuration) <= 15 && !a.instrumental ? 0 : 1;
+      const bValid =
+        Math.abs(b.duration - songDuration) <= 15 && !b.instrumental ? 0 : 1;
+      if (aValid !== bValid) return aValid - bValid;
 
-      return left - right;
+      const aSynced = a.syncedLyrics ? 0 : 1;
+      const bSynced = b.syncedLyrics ? 0 : 1;
+      if (aSynced !== bSynced) return aSynced - bSynced;
+
+      const aBadSpacing = hasBrokenSpacing(
+        a.syncedLyrics || a.plainLyrics || '',
+      )
+        ? 1
+        : 0;
+      const bBadSpacing = hasBrokenSpacing(
+        b.syncedLyrics || b.plainLyrics || '',
+      )
+        ? 1
+        : 0;
+      if (aBadSpacing !== bBadSpacing) return aBadSpacing - bBadSpacing;
+
+      return (
+        Math.abs(a.duration - songDuration) -
+        Math.abs(b.duration - songDuration)
+      );
     });
 
     const closestResult = filteredResults[0];
