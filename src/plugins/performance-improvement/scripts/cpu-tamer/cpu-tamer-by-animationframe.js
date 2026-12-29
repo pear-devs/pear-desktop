@@ -53,20 +53,6 @@ export const injectCpuTamerByAnimationFrame = ((__CONTEXT__) => {
     };
   })();
 
-  const isGPUAccelerationAvailable = (() => {
-    // https://gist.github.com/cvan/042b2448fcecefafbb6a91469484cdf8
-    try {
-      const canvas = document.createElement('canvas');
-      return !!(canvas.getContext('webgl') || canvas.getContext('experimental-webgl'));
-    } catch (e) {
-      return false;
-    }
-  })();
-
-  if (!isGPUAccelerationAvailable) {
-    throw new Error('Your browser does not support GPU Acceleration. CPU Tamer by AnimationFrame is skipped.');
-  }
-
   const timeupdateDT = (() => {
 
     window.__j6YiAc__ = 1;
@@ -147,54 +133,9 @@ export const injectCpuTamerByAnimationFrame = ((__CONTEXT__) => {
     /** @type {Function|null} */
     let afInterupter = null;
 
-    const getRAFHelper = () => {
-      const asc = document.createElement('a-f');
-      if (!('onanimationiteration' in asc)) {
-        return (resolve) => requestAnimationFrame(afInterupter = resolve);
-      }
-      asc.id = 'a-f';
-      let qr = null;
-      asc.onanimationiteration = function () {
-        if (qr !== null) qr = (qr(), null);
-      }
-      if (!document.getElementById('afscript')) {
-        const style = document.createElement('style');
-        style.id = 'afscript';
-        style.textContent = `
-          @keyFrames aF1 {
-            0% {
-              order: 0;
-            }
-            100% {
-              order: 1;
-            }
-          }
-          #a-f[id] {
-            visibility: collapse !important;
-            position: fixed !important;
-            display: block !important;
-            top: -100px !important;
-            left: -100px !important;
-            margin:0 !important;
-            padding:0 !important;
-            outline:0 !important;
-            border:0 !important;
-            z-index:-1 !important;
-            width: 0px !important;
-            height: 0px !important;
-            contain: strict !important;
-            pointer-events: none !important;
-            animation: 1ms steps(2, jump-none) 0ms infinite alternate forwards running aF1 !important;
-          }
-        `;
-        (document.head || document.documentElement).appendChild(style);
-      }
-      document.documentElement.insertBefore(asc, document.documentElement.firstChild);
-      return (resolve) => (qr = afInterupter = resolve);
-    };
-
-    /** @type {(resolve: () => void)}  */
-    const rafPN = getRAFHelper(); // rAF will not execute if document is hidden
+    // A plain rAF only renders a frame on demand; an infinite CSS animation
+    // would force one every vsync. The 125ms interval below covers hidden windows.
+    const rafPN = (resolve) => requestAnimationFrame(afInterupter = resolve);
 
     (() => {
       let afPromiseP, afPromiseQ; // non-null

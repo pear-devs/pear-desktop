@@ -551,17 +551,20 @@ app.once('browser-window-created', (_event, win) => {
     win.webContents.userAgent = updatedUserAgent;
     app.userAgentFallback = updatedUserAgent;
 
-    win.webContents.session.webRequest.onBeforeSendHeaders((details, cb) => {
-      // This will only happen if login failed, and "retry" was pressed
-      if (
-        win.webContents.getURL().startsWith('https://accounts.google.com') &&
-        details.url.startsWith('https://accounts.google.com')
-      ) {
-        details.requestHeaders['User-Agent'] = originalUserAgent;
-      }
+    // Filtered so other requests skip the round trip through this process
+    win.webContents.session.webRequest.onBeforeSendHeaders(
+      { urls: ['https://accounts.google.com/*'] },
+      (details, cb) => {
+        // This will only happen if login failed, and "retry" was pressed
+        if (
+          win.webContents.getURL().startsWith('https://accounts.google.com')
+        ) {
+          details.requestHeaders['User-Agent'] = originalUserAgent;
+        }
 
-      cb({ requestHeaders: details.requestHeaders });
-    });
+        cb({ requestHeaders: details.requestHeaders });
+      },
+    );
   }
 
   setupSongInfo(win);
