@@ -1,6 +1,7 @@
 import { t } from '@/i18n';
 
 import { providerNames } from './providers';
+import { translationLanguages } from './translation-languages';
 
 import type { SyncedLyricsPluginConfig } from './types';
 import type { MenuContext } from '@/types/contexts';
@@ -152,6 +153,32 @@ export const menu = async (
           romanization: item.checked,
         });
       },
+    },
+    {
+      label: t('plugins.synced-lyrics.menu.translation.label'),
+      toolTip: t('plugins.synced-lyrics.menu.translation.tooltip'),
+      type: 'submenu',
+      submenu: [
+        {
+          label: t('plugins.synced-lyrics.menu.translation.off.label'),
+          type: 'radio',
+          checked: !config.translationLanguage,
+          click() {
+            ctx.setConfig({ translationLanguage: '' });
+          },
+        },
+        ...translationLanguages.map(
+          ({ code, label }) =>
+            ({
+              label,
+              type: 'radio',
+              checked: config.translationLanguage === code,
+              click() {
+                ctx.setConfig({ translationLanguage: code });
+              },
+            }) as const,
+        ),
+      ],
     },
     {
       label: t('plugins.synced-lyrics.menu.convert-chinese-character.label'),
