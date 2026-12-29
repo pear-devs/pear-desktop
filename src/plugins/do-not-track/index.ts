@@ -1,4 +1,4 @@
-import { contextBridge, webFrame, type BrowserWindow } from 'electron';
+import { webFrame, type BrowserWindow } from 'electron';
 
 import { t } from '@/i18n';
 import { createPlugin } from '@/utils';
@@ -106,33 +106,22 @@ export default createPlugin({
     },
   },
   preload: {
-    // see #1478
-    script: `const _prunerFn = window._pruner;
-    window._pruner = undefined;
-    JSON.parse = new Proxy(JSON.parse, {
-      apply() {
-        return _prunerFn(Reflect.apply(...arguments));
-      },
-    });
-    Response.prototype.json = new Proxy(Response.prototype.json, {
-      apply() {
-        return Reflect.apply(...arguments).then((o) => _prunerFn(o));
-      },
-    }); 0`,
     async start({ getConfig }) {
       const config = await getConfig();
 
-      if (config.blocker === blockers.InPlayer && !isInjected()) {
-        inject(contextBridge);
-        await webFrame.executeJavaScript(this.script);
-      } else if (config.blocker === blockers.WithBlocklists) {
+      if (!isInjected()) {
+        await inject(webFrame);
+      }
+      if (config.blocker === blockers.WithBlocklists) {
         await injectCliqzPreload();
       }
     },
     async onConfigChange(newConfig) {
-      if (newConfig.blocker === blockers.InPlayer && !isInjected()) {
-        inject(contextBridge);
-        await webFrame.executeJavaScript(this.script);
+      if (!isInjected()) {
+        await inject(webFrame);
+      }
+      if (newConfig.blocker === blockers.WithBlocklists) {
+        await injectCliqzPreload();
       }
     },
   },
