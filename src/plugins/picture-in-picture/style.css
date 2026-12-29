@@ -20,13 +20,13 @@ ytmusic-app-layout.pip ytmusic-player-expanding-menu {
   top: 22px !important;
 }
 
-/* make player-bar not draggable if in-app-menu is enabled */
-.cet-container ytmusic-app-layout.pip ytmusic-player-bar {
+/* make player-bar not draggable */
+ytmusic-app-layout.pip ytmusic-player-bar {
   -webkit-app-region: no-drag !important;
 }
 
-/* make player draggable if in-app-menu is enabled */
-.cet-container ytmusic-app-layout.pip #player {
+/* make player draggable */
+ytmusic-app-layout.pip #player {
   -webkit-app-region: drag !important;
 }
 
