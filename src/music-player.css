@@ -87,3 +87,24 @@ tp-yt-iron-dropdown,
 tp-yt-paper-dialog {
   app-region: no-drag;
 }
+
+/* Fullscreen: let the player bar auto-hide again.
+   The finished `player-bar-slide-up` animation (fill-mode both, opacity 1)
+   overrides YouTube Music's own `opacity: 0` while the controls are hidden. */
+ytmusic-app-layout[player-fullscreened] > ytmusic-player-bar {
+  animation: none !important;
+}
+
+/* keep it visible while the mouse is on it */
+ytmusic-app-layout[player-fullscreened] > ytmusic-player-bar:hover {
+  opacity: 1 !important;
+}
+
+/* hide the cursor over the player together with the controls */
+ytmusic-app-layout[player-fullscreened]:not([show-fullscreen-controls])
+  ytmusic-player-page,
+ytmusic-app-layout[player-fullscreened]:not([show-fullscreen-controls])
+  ytmusic-player-page
+  * {
+  cursor: none !important;
+}

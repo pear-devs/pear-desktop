@@ -160,6 +160,30 @@ async function onApiLoaded() {
     }
   };
 
+  // In fullscreen the overlay above the video (`#song-media-window`) receives
+  // the mouse moves, so the player never sees them and does not show its
+  // controls again. Forward real moves to the player (throttled).
+  let lastFullscreenMouseMove = 0;
+  document.addEventListener(
+    'mousemove',
+    (e) => {
+      if (!e.isTrusted || !isFullscreen()) return;
+      const now = performance.now();
+      if (now - lastFullscreenMouseMove < 150) return;
+      lastFullscreenMouseMove = now;
+      const moviePlayer = document.querySelector('#movie_player');
+      if (!moviePlayer || moviePlayer.contains(e.target as Node)) return;
+      moviePlayer.dispatchEvent(
+        new MouseEvent('mousemove', {
+          bubbles: true,
+          clientX: e.clientX,
+          clientY: e.clientY,
+        }),
+      );
+    },
+    true,
+  );
+
   window.ipcRenderer.on('peard:get-fullscreen', () => {
     window.ipcRenderer.send('peard:set-fullscreen', isFullscreen());
   });
