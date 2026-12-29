@@ -504,6 +504,18 @@
       },
       "name": "Do Not Track"
     },
+    "easy-playlist": {
+      "button": "Save to playlist",
+      "description": "Adds Save to playlist buttons to the queue and player bar",
+      "menu": {
+        "enable-player-bar-button": "Enable player bar button",
+        "enable-queue-button": "Enable queue button",
+        "left": "Left of reorder handle",
+        "queue-position": "Queue button position",
+        "right": "Beside action menu"
+      },
+      "name": "Easy Playlist"
+    },
     "downloader": {
       "backend": {
         "dialog": {
