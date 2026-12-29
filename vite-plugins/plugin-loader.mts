@@ -37,6 +37,8 @@ const getPropertyName = (prop: Node): string | null => {
 
 export default function (
   mode: 'backend' | 'preload' | 'renderer' | 'none',
+  includeContexts = false,
+  includeMenu = false,
 ): PluginOption {
   return {
     name: 'ytm-plugin-loader',
@@ -127,7 +129,11 @@ export default function (
             propMap.get(ctx)?.remove();
             continue;
           }
-          if (ctx === mode || (ctx === 'menu' && mode === 'backend')) continue;
+          if (
+            ctx === mode ||
+            (ctx === 'menu' && (mode === 'backend' || includeMenu))
+          )
+            continue;
           if (propMap.has(ctx)) propMap.get(ctx)?.remove();
         }
 
@@ -146,6 +152,13 @@ export default function (
           .getDeclarations()[0]
           .getInitializerIfKindOrThrow(ts.SyntaxKind.ObjectLiteralExpression);
 
+        if (includeContexts) {
+          stubObjExpr.addPropertyAssignment({
+            name: 'contexts',
+            initializer: JSON.stringify(contexts.filter((ctx) => propMap.has(ctx))),
+          });
+        }
+
         // Similarly build a map for the stub properties
         const stubMap = new Map<string, ObjectLiteralElementLike>();
         for (const prop of stubObjExpr.getProperties()) {
@@ -154,7 +167,7 @@ export default function (
         }
 
         const stubContexts =
-          mode === 'backend'
+          mode === 'backend' || includeMenu
             ? contexts.filter((ctx) => ctx !== 'menu')
             : contexts;
         for (const ctx of stubContexts) {
