@@ -1,39 +1,29 @@
-export const isMusicOrVideoTrack = () => {
-  for (const menuSelector of document.querySelectorAll<
-    HTMLAnchorElement & {
-      data: {
-        watchEndpoint: {
-          videoId: string;
-        };
-        addToPlaylistEndpoint: {
-          videoId: string;
-        };
-        clickTrackingParams: string;
-      };
+import type { MenuNavigationItemRendererNavigationEndpoint } from '@/types/datahost-get-state';
+
+const getMenuEndpoints = (menu: ParentNode) =>
+  menu.querySelectorAll<
+    HTMLAnchorElement & { data?: MenuNavigationItemRendererNavigationEndpoint }
+  >('#navigation-endpoint');
+
+export const getMenuVideoId = (menu: ParentNode) => {
+  let watchVideoId: string | undefined;
+  for (const { data } of getMenuEndpoints(menu)) {
+    if (data?.addToPlaylistEndpoint?.videoId) {
+      return data.addToPlaylistEndpoint.videoId;
     }
-  >('tp-yt-paper-listbox #navigation-endpoint')) {
-    if (
-      menuSelector?.data?.addToPlaylistEndpoint?.videoId ||
-      menuSelector?.data?.watchEndpoint?.videoId
-    ) {
-      return true;
-    }
+    watchVideoId ||= data?.watchEndpoint?.videoId;
   }
-  return false;
+  return watchVideoId;
 };
 
-export const isAlbumOrPlaylist = () => {
-  for (const menuSelector of document.querySelectorAll<
-    HTMLAnchorElement & {
-      data: {
-        addToPlaylistEndpoint: {
-          playlistId: string;
-        };
-        clickTrackingParams: string;
-      };
-    }
-  >('tp-yt-paper-listbox #navigation-endpoint')) {
-    if (menuSelector?.data?.addToPlaylistEndpoint?.playlistId) {
+export const isMusicOrVideoTrack = () =>
+  Array.from(document.querySelectorAll('tp-yt-paper-listbox')).some(
+    getMenuVideoId,
+  );
+
+export const isAlbumOrPlaylist = (menu: ParentNode) => {
+  for (const { data } of getMenuEndpoints(menu)) {
+    if (data?.addToPlaylistEndpoint?.playlistId) {
       return true;
     }
   }
