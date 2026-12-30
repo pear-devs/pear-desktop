@@ -736,8 +736,26 @@ export const register = (
       return ctx.body(null);
     }
 
-    const body = { ...info };
+    const body = {
+      elapsedMilliseconds: 0,
+      ...info,
+    };
     delete body.image;
+
+    // Live position with ms precision, from the player's own clock (what the
+    // progress bar shows). Not video.currentTime: YTM keeps one media stream
+    // across songs (gapless), so the <video> timeline carries earlier tracks
+    // and can sit minutes past the current song's real position.
+    const currentTime = (await window.webContents.executeJavaScript(
+      '(document.querySelector("#movie_player")?.getCurrentTime?.() ?? document.querySelector("video")?.currentTime) ?? null',
+    )) as number | null;
+
+    if (typeof currentTime === 'number' && Number.isFinite(currentTime)) {
+      body.elapsedMilliseconds = Math.floor(currentTime * 1000);
+      body.elapsedSeconds = Math.floor(currentTime);
+    } else if (typeof body.elapsedSeconds === 'number') {
+      body.elapsedMilliseconds = Math.floor(body.elapsedSeconds * 1000);
+    }
 
     ctx.status(200);
     return ctx.json(body satisfies ResponseSongInfo);
