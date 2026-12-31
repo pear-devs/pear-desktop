@@ -678,3 +678,24 @@ test('detaching during a toggle restores the shuffle state', async () => {
   expect(env.items()).toEqual(['a', 'b']);
   expect(env.nativeShuffles()).toBe(0);
 });
+
+for (const [name, order] of [
+  ['before', ['added', 'c']],
+  ['after', ['c', 'added']],
+] as const) {
+  test(`keeps a track added right ${name} a batch, in the same tick`, async () => {
+    const env = pendingSetup({
+      continuation: 'c1',
+      config: { loadWholePlaylist: false },
+    });
+    env.plugin.attach();
+    await settle();
+    env.queue.shuffle();
+    for (const id of order) env.add(id, env.items().length);
+    env.queue.continuation = 'c2';
+    env.pending[0](watchNext([item('b'), item('a'), item('c')]));
+    await settle();
+    expect(env.items()).toEqual(['a', 'b', ...order]);
+    expect(env.shuffleEnabled()).toBe(false);
+  });
+}

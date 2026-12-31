@@ -57,6 +57,8 @@ type Baseline = {
   continuation: string | undefined;
   /** Someone changed the queue since; replacing it would lose that. */
   edited: boolean;
+  /** Additions since the last check; the player makes one at a time. */
+  additions: number;
 };
 
 const withTimeout = <T>(promise: Promise<T>, ms: number) =>
@@ -232,6 +234,7 @@ export class FullShuffle {
       ids: this.queueIds(),
       continuation: this.queueEl!.queue.continuation,
       edited: false,
+      additions: 0,
     };
   }
 
@@ -243,7 +246,11 @@ export class FullShuffle {
     const sameStart = base.ids.every((id, i) => ids[i] === id);
     // The player's own loading appends a batch and moves the continuation on.
     const batchLoaded = this.queueEl!.queue.continuation !== base.continuation;
-    if (!sameStart || (ids.length > base.ids.length && !batchLoaded)) {
+    if (
+      !sameStart ||
+      base.additions > 1 ||
+      (ids.length > base.ids.length && !batchLoaded)
+    ) {
       base.edited = true;
     }
     return base.edited;
@@ -257,6 +264,7 @@ export class FullShuffle {
     const edited = this.noteEdits();
     change?.();
     if (this.baseline?.generation !== this.generation || edited) return;
+    this.baseline.additions = 0;
     this.baseline.ids = this.queueIds();
     this.baseline.continuation = this.queueEl!.queue.continuation;
   }
@@ -395,7 +403,10 @@ export class FullShuffle {
         const result = forward(action);
         // Judge each addition by itself, once the player had the chance to
         // move the continuation on; a later batch must not hide this one.
-        if (this.baseline) setTimeout(() => this.changeQueue());
+        if (this.baseline) {
+          this.baseline.additions++;
+          setTimeout(() => this.changeQueue());
+        }
         return result;
       }
 
