@@ -215,7 +215,12 @@
     }
   },
   "plugins": {
+    "ad-speedup": {
+      "description": "Se un anuncio se reproduce, silénciase o audio e fixa a velocidade do playback a 16x",
+      "name": "Aumento da velocidade dos anuncios"
+    },
     "album-actions": {
+      "description": "Engade botóns de «Retirar non me gusta», «Non me gusta», «Gústame» e «Retirar gústame» para aplicalo a todas as cancións dunha lista de reprodución ou álbum",
       "name": "Accións do álbum"
     },
     "album-color-theme": {
@@ -226,11 +231,13 @@
           "submenu": {
             "percent": "{{ratio}}%"
           }
-        }
+        },
+        "enable-seekbar": "Activar temas á barra de busca"
       },
       "name": "Temas de cor do álbum"
     },
     "ambient-mode": {
+      "description": "Aplica un efecto de iluminación proxectando cores suaves do vídeo cara ao fondo da pantalla",
       "menu": {
         "blur-amount": {
           "label": "Cantidade de difuminado",
@@ -239,6 +246,7 @@
           }
         },
         "buffer": {
+          "label": "Búfer",
           "submenu": {
             "buffer": "{{buffer}}"
           }
@@ -261,22 +269,49 @@
             "percent": "{{size}}%"
           }
         },
+        "smoothness-transition": {
+          "label": "Transición suave",
+          "submenu": {
+            "during": "Durante {{interpolationTime}}s"
+          }
+        },
         "use-fullscreen": {
           "label": "Usando pantalla completa"
         }
       },
       "name": "Modo ambiente"
     },
+    "amuse": {
+      "description": "Engade compatibilidade con {{applicationName}} para o widget de reprodución actual de Amuse, de 6K Labs",
+      "name": "Amuse",
+      "response": {
+        "query": "O servidor da API de Amuse está en execución. Fai un GET /query para obter información sobre cancións."
+      }
+    },
     "api-server": {
+      "description": "Engade un servidor API para controlar o reprodutor",
       "dialog": {
         "request": {
           "buttons": {
             "allow": "Permitir",
             "deny": "Rexeitar"
-          }
+          },
+          "message": "Permitir que {{ID}} ({{origin}}) acceda á API?",
+          "title": "Solicitude de autorización da API"
         }
       },
       "menu": {
+        "auth-strategy": {
+          "label": "Estratexia de autorización",
+          "submenu": {
+            "auth-at-first": {
+              "label": "Autorizar á primeira solicitude"
+            },
+            "none": {
+              "label": "Sen autorización"
+            }
+          }
+        },
         "hostname": {
           "label": "Nome do host"
         },
@@ -284,25 +319,62 @@
           "label": "HTTPS e certificados",
           "submenu": {
             "cert": {
+              "dialogTitle": "Seleccione ficheiro de certificado HTTPS",
               "label": "Arquivo de certificado (.crt/.pem)"
             },
             "enable-https": {
               "label": "Habilitar HTTPS"
+            },
+            "key": {
+              "dialogTitle": "Seleccione ficheiro da clave privada HTTPS",
+              "label": "Ficheiro de clave privada (.key/.pem)"
             }
           }
         },
         "port": {
           "label": "Porto"
         }
+      },
+      "name": "Servidor de API [Beta]",
+      "prompt": {
+        "hostname": {
+          "label": "Introduza o nome de host (como 0.0.0.0) para o servidor da API:",
+          "title": "Nome de host"
+        },
+        "port": {
+          "label": "Introduza o porto para o servidor da API:",
+          "title": "Porto"
+        }
       }
     },
     "audio-compressor": {
+      "description": "Aplica compresión ao audio (reduce o volume das partes máis fortes do sinal e aumenta o volume das partes máis suaves)",
       "name": "Compresor de audio"
     },
     "auth-proxy-adapter": {
+      "description": "Compatibilidade co uso de servizos de proxy de autenticación",
       "menu": {
         "disable": "Desabilitar adaptador Proxy",
-        "enable": "Habilitar adaptador Proxy"
+        "enable": "Habilitar adaptador Proxy",
+        "hostname": {
+          "label": "Nome de host"
+        },
+        "port": {
+          "label": "Porto"
+        }
+      }
+    },
+    "music-together": {
+      "description": "Comparte unha lista de reprodución con outras persoas. Cando o anfitrión reproduza unha canción, todos os demais escoitarán a mesma canción"
+    },
+    "shortcuts": {
+      "description": "Permite configurar atallos de teclado globais para a reprodución (reproducir/pausar/seguinte/anterior) e desactivar a visualización en pantalla (OSD) multimedia mediante a substitución das teclas multimedia; tamén permite activar a busca con Ctrl/CMD + F, habilitar a compatibilidade con MPRIS de Linux para as teclas multimedia e definir atallos de teclado personalizados para usuarios avanzados"
+    },
+    "synced-lyrics": {
+      "menu": {
+        "show-lyrics-even-if-inexact": {
+          "tooltip": "Se non se atopa a canción, o complemento volve intentalo cunha consulta de busca diferente.\nO resultado do segundo intento pode non ser exacto."
+        }
       }
     }
   }
