@@ -7,11 +7,15 @@
   & svg {
     width: 24px;
     height: 24px;
-    fill: rgba(255, 255, 255, 0.5);
+    fill: color-mix(
+      in srgb,
+      var(--ytmusic-text-primary, #fff) 50%,
+      transparent
+    );
   }
 
   &:hover svg:hover {
-    fill: #fff;
+    fill: var(--ytmusic-text-primary, #fff);
   }
 }
 #right-content > .music-together-divider {
@@ -22,7 +26,11 @@
 }
 
 .music-together-divider {
-  background-color: rgba(255, 255, 255, 0.15);
+  background-color: color-mix(
+    in srgb,
+    var(--ytmusic-text-primary, #fff) 15%,
+    transparent
+  );
 }
 .music-together-divider.horizontal {
   width: 100%;
@@ -71,7 +79,7 @@
   height: 48px;
   align-items: center;
   padding: 0 8px;
-  --iron-icon-fill-color: #fff;
+  --iron-icon-fill-color: var(--ytmusic-text-primary, #fff);
 
   &:not([is-disabled]) {
     cursor: pointer;
@@ -79,7 +87,7 @@
   &:hover {
     background-color: var(
       --ytmusic-menu-item-hover-background-color,
-      rgba(255, 255, 255, 0.05)
+      color-mix(in srgb, var(--ytmusic-text-primary, #fff) 5%, transparent)
     );
   }
 }
@@ -136,7 +144,7 @@
   width: 100%;
 
   font-size: 14px;
-  color: rgba(255, 255, 255, 0.5);
+  color: color-mix(in srgb, var(--ytmusic-text-primary, #fff) 50%, transparent);
   text-align: center;
 }
 
@@ -152,7 +160,7 @@
 .music-together-name {
   display: none;
 
-  color: #fff;
+  color: var(--ytmusic-text-primary, #fff);
   font-size: 14px;
   margin-left: 8px;
 }
