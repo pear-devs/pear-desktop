@@ -484,7 +484,14 @@ export default createPlugin<
       ipc.handle(MEASURE, (boxes: Box[]) =>
         Promise.all(
           boxes.map(async ({ ignore, holes, ...rect }) => {
-            const shot = await window.webContents.capturePage(rect);
+            // Page zoom is not applied to the capture area.
+            const zoom = window.webContents.getZoomFactor();
+            const shot = await window.webContents.capturePage({
+              x: Math.round(rect.x * zoom),
+              y: Math.round(rect.y * zoom),
+              width: Math.round(rect.width * zoom),
+              height: Math.round(rect.height * zoom),
+            });
             if (shot.isEmpty()) return null;
             const small = shot.resize({ width: Math.min(rect.width, 64) });
             const { width, height } = small.getSize();

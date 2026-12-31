@@ -5,6 +5,7 @@ import {
   lightColor,
   lightRules,
   parseColor,
+  readDeclarations,
   type RuleData,
   scopeSelector,
   splitSelectors,
@@ -46,9 +47,9 @@ const notDark =
 
 test('scopes selectors under the light attribute', () => {
   expect(scopeSelector('html, :root, a.b > c')).toBe(
-    `html[pear-light], html[pear-light], :where(html[pear-light]) a.b > c${notDark}`,
+    `html:where([pear-light]), :root:where([pear-light]), :where(html[pear-light]) a.b > c${notDark}`,
   );
-  expect(scopeSelector('html[dark] x')).toBe('html[pear-light][dark] x');
+  expect(scopeSelector('html[dark] x')).toBe('html:where([pear-light])[dark] x');
   expect(scopeSelector('html5-video')).toBe(
     `:where(html[pear-light]) html5-video${notDark}`,
   );
@@ -120,7 +121,7 @@ test('leaves variables the page themes itself alone', () => {
   const { rules, rootVariables } = lightRules(sheet, themed);
   // No twin for the dark branch or for the themed variable.
   expect(rules).toEqual([
-    `:where(html[pear-light]) [light]${notDark}, html[pear-light]{--ytmusic-bg:rgb(253,253,253)}`,
+    `:where(html[pear-light]) [light]${notDark}, html:where([pear-light]){--ytmusic-bg:rgb(253,253,253)}`,
   ]);
   expect(rootVariables).toEqual(['--ytmusic-bg']);
 });
@@ -147,8 +148,10 @@ test('repeats unchanged colours so an earlier twin does not win', () => {
       style('.button', [['background-color', '#fff']]),
       style('.playing .button', [['background-color', 'rgba(0, 0, 0, 0)']]),
       style('.off .button', [['background-color', 'transparent']]),
+      style('.named .button', [['background-color', 'red']]),
+      style('.reset .button', [['background-image', 'none']]),
       style('.button:hover', [['background-color', 'var(--hover)']]),
-      style('.plain', [['border-top-width', '1px']]),
+      style('.plain', [['display', 'none']]),
     ],
     new Set(),
   );
@@ -156,6 +159,8 @@ test('repeats unchanged colours so an earlier twin does not win', () => {
     `:where(html[pear-light]) .button${notDark}{background-color:rgb(15,15,15)}`,
     `:where(html[pear-light]) .playing .button${notDark}{background-color:rgba(0, 0, 0, 0)}`,
     `:where(html[pear-light]) .off .button${notDark}{background-color:transparent}`,
+    `:where(html[pear-light]) .named .button${notDark}{background-color:red}`,
+    `:where(html[pear-light]) .reset .button${notDark}{background-image:none}`,
     `:where(html[pear-light]) .button:hover${notDark}{background-color:var(--hover)}`,
   ]);
 });
@@ -172,4 +177,23 @@ test('reports page variables that only refer to a changed one', () => {
     new Set(),
   );
   expect(rootVariables.sort()).toEqual(['--text', '--white']);
+});
+
+test('reads a shorthand whose parts are empty because of a variable', () => {
+  // What Chromium reports for `background: var(--x) !important; color: red`.
+  const values: Record<string, string> = {
+    'background': 'var(--x)',
+    'background-image': '',
+    'background-color': '',
+    'color': 'red',
+  };
+  const style = Object.assign(['background-image', 'background-color', 'color'], {
+    getPropertyValue: (name: string) => values[name] ?? '',
+    getPropertyPriority: (name: string) =>
+      name.startsWith('background') ? 'important' : '',
+  });
+  expect(readDeclarations(style)).toEqual([
+    ['background', 'var(--x)', true],
+    ['color', 'red', false],
+  ]);
 });

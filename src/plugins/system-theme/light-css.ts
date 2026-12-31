@@ -111,12 +111,8 @@ export const lightColor = (input: string, fade = false): string => {
 
 const COLOR_RE =
   /#[0-9a-f]{3,8}\b|rgba?\([^)]*\)|(?<![-\w])(?:white|black)(?![-\w])/gi;
-// Repeated even when unchanged: at equal strength, the twin of an earlier rule
-// would win over a later original.
-const REPEATED =
-  /#[0-9a-f]{3,8}\b|rgba?\(|var\(|(?<![-\w])(?:transparent|white|black|inherit|currentcolor)(?![-\w])/i;
 const COLOR_PROPS =
-  /^(--|color$|background|border|outline-color$|fill$|stroke$|caret-color$|text-decoration-color$|column-rule-color$)/;
+  /^(--|color$|background|border|outline(-color)?$|fill$|stroke$|caret-color$|text-decoration(-color)?$|column-rule(-color)?$)/;
 // Things drawn over pictures or video keep their dark look.
 const SKIP_SELECTOR =
   /overlay|ytp-|html5-|thumbnail|#movie_player|ytmusic-player(?![-\w])|(^|[\s>+~(,])video(?![-\w])|scrim/i;
@@ -156,19 +152,51 @@ export type RuleData =
     }
   | { kind: 'media' | 'supports'; condition: string; rules: RuleData[] };
 
+type Declarations = RuleData & { kind: 'style' };
+type StyleSource = ArrayLike<string> &
+  Pick<CSSStyleDeclaration, 'getPropertyValue' | 'getPropertyPriority'>;
+
+const shorthandsOf = (prop: string) => {
+  const parts = prop.split('-');
+  const names = parts.slice(1).map((_, i) => parts.slice(0, i + 1).join('-'));
+  return prop.startsWith('border-') && prop.endsWith('-color')
+    ? ['border-color', ...names]
+    : names;
+};
+
+export const readDeclarations = (
+  style: StyleSource,
+): Declarations['declarations'] => {
+  const out = new Map<string, [string, string, boolean]>();
+  for (const prop of Array.from(style)) {
+    let name = prop;
+    // The parts of `background: var(--x)` read as empty; only the shorthand
+    // itself has the value.
+    if (!prop.startsWith('--') && !style.getPropertyValue(prop)) {
+      const shorthand = shorthandsOf(prop).find((it) =>
+        style.getPropertyValue(it),
+      );
+      if (!shorthand) continue;
+      name = shorthand;
+    }
+    if (out.has(name)) continue;
+    out.set(name, [
+      name,
+      style.getPropertyValue(name),
+      !!style.getPropertyPriority(name),
+    ]);
+  }
+  return [...out.values()];
+};
+
 export function readRules(list: CSSRuleList): RuleData[] {
   const out: RuleData[] = [];
   for (const rule of Array.from(list)) {
     if (rule instanceof CSSStyleRule) {
-      const style = rule.style;
       out.push({
         kind: 'style',
         selector: rule.selectorText,
-        declarations: Array.from(style).map((prop) => [
-          prop,
-          style.getPropertyValue(prop),
-          !!style.getPropertyPriority(prop),
-        ]),
+        declarations: readDeclarations(rule.style),
       });
     } else if (
       rule instanceof CSSMediaRule ||
@@ -213,7 +241,7 @@ export const splitSelectors = (text: string): string[] => {
 
 const scopePart = (selector: string, within?: string) => {
   if (ROOT.test(selector)) {
-    return selector.replace(ROOT, `html[${LIGHT_ATTR}]`);
+    return selector.replace(ROOT, `$1:where([${LIGHT_ATTR}])`);
   }
   const pseudo = PSEUDO_ELEMENT.exec(selector);
   const at = pseudo ? pseudo.index : selector.length;
@@ -258,7 +286,8 @@ const lightDeclarations = (
     const fade = value.includes('gradient') && FADE_TARGET.test(value);
     const light = value.replace(COLOR_RE, (m) => lightColor(m, fade));
     const changed = light !== value;
-    if (!changed && !REPEATED.test(value)) continue;
+    // Unchanged values are repeated too: at equal strength, the twin of an
+    // earlier rule would win over a later original.
     out.push(`${prop}:${light}${important ? ' !important' : ''}`);
     if (changed && prop.startsWith('--')) variables.push(prop);
   }
