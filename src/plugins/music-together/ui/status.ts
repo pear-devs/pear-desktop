@@ -5,6 +5,10 @@ import statusHTML from '../templates/status.html?raw';
 
 import type { Permission, Profile } from '../types';
 
+// The page's own text colour, so labels stay readable in light themes too
+const textColor = (percent: number) =>
+  `color-mix(in srgb, var(--ytmusic-text-primary, #fff) ${percent}%, transparent)`;
+
 export const createStatus = () => {
   const element = ElementFromHtml(statusHTML);
   const icon = document.querySelector<HTMLImageElement>(
@@ -28,7 +32,7 @@ export const createStatus = () => {
       statusLabel.textContent = t(
         'plugins.music-together.menu.status.disconnected',
       );
-      statusLabel.style.color = 'rgba(255, 255, 255, 0.5)';
+      statusLabel.style.color = textColor(50);
     }
 
     if (status === 'host') {
@@ -38,7 +42,7 @@ export const createStatus = () => {
 
     if (status === 'guest') {
       statusLabel.textContent = t('plugins.music-together.menu.status.guest');
-      statusLabel.style.color = 'rgba(255, 255, 255, 1)';
+      statusLabel.style.color = textColor(100);
     }
   };
 
@@ -47,21 +51,21 @@ export const createStatus = () => {
       permissionLabel.textContent = t(
         'plugins.music-together.menu.permission.host-only',
       );
-      permissionLabel.style.color = 'rgba(255, 255, 255, 0.5)';
+      permissionLabel.style.color = textColor(50);
     }
 
     if (permission === 'playlist') {
       permissionLabel.textContent = t(
         'plugins.music-together.menu.permission.playlist',
       );
-      permissionLabel.style.color = 'rgba(255, 255, 255, 0.75)';
+      permissionLabel.style.color = textColor(75);
     }
 
     if (permission === 'all') {
       permissionLabel.textContent = t(
         'plugins.music-together.menu.permission.all',
       );
-      permissionLabel.style.color = 'rgba(255, 255, 255, 1)';
+      permissionLabel.style.color = textColor(100);
     }
   };
 
