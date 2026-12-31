@@ -598,3 +598,43 @@ test('keeps an added track when the shuffle request fails', async () => {
   expect(env.shuffleEnabled()).toBe(false);
   expect(env.nativeShuffles()).toBe(0);
 });
+
+for (const [name, inSession, batchFirst] of [
+  ['the user', false, false],
+  ['the user, after the batch,', false, true],
+  ['a session', true, false],
+] as const) {
+  test(`a batch loaded by the player does not hide a track ${name} added`, async () => {
+    const env = pendingSetup({
+      continuation: 'c1',
+      config: { loadWholePlaylist: false },
+    });
+    const loadBatch = async () => {
+      env.add('c', env.items().length);
+      env.queue.continuation = 'c2';
+      await settle();
+    };
+    env.plugin.attach();
+    await settle();
+    env.queue.shuffle();
+    const ours = env.store.dispatch;
+    if (inSession) {
+      env.store.dispatch = (action) => ours(action);
+      env.setSession(true);
+    }
+    if (batchFirst) await loadBatch();
+    env.add('added', env.items().length);
+    await settle();
+    if (!batchFirst) await loadBatch();
+    if (inSession) {
+      env.store.dispatch = ours;
+      env.setSession(false);
+    }
+    const edited = env.items();
+    expect(edited).toHaveLength(4);
+    env.pending[0](watchNext([item('b'), item('a'), item('c')]));
+    await settle();
+    expect(env.items()).toEqual(edited);
+    expect(env.shuffleEnabled()).toBe(false);
+  });
+}

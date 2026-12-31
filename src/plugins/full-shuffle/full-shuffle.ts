@@ -236,11 +236,14 @@ export class FullShuffle {
     return base.edited;
   }
 
-  /** Makes a change of our own without it counting as an edit. */
-  private changeQueue(change: () => void) {
+  /**
+   * Checks the queue for edits, then makes a change of our own, if any, and
+   * remembers the result as the state to compare with next.
+   */
+  private changeQueue(change?: () => void) {
     const edited = this.noteEdits();
-    change();
-    if (!this.baseline || edited) return;
+    change?.();
+    if (this.baseline?.generation !== this.generation || edited) return;
     this.baseline.ids = this.queueIds();
     this.baseline.continuation = this.queueEl!.queue.continuation;
   }
@@ -374,6 +377,14 @@ export class FullShuffle {
       case 'CLEAR':
         this.generation++;
         return forward(action);
+
+      case 'ADD_ITEMS': {
+        const result = forward(action);
+        // Judge each addition by itself, once the player had the chance to
+        // move the continuation on; a later batch must not hide this one.
+        if (this.baseline) setTimeout(() => this.changeQueue());
+        return result;
+      }
 
       default:
         return forward(action);
