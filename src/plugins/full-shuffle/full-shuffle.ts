@@ -33,6 +33,10 @@ export type Page = {
   musicTogetherSession: () => boolean;
   /** Calls the listener when a session starts or ends; returns an unwatch. */
   watchSession: (listener: () => void) => () => void;
+  /** Calls the listener when the shuffle button on a playlist page is clicked. */
+  watchPlaylistToggle: (
+    listener: (enable: boolean, playlistId: string | null) => void,
+  ) => () => void;
   fetchTimeoutMs: number;
 };
 
@@ -65,6 +69,7 @@ export class FullShuffle {
   private detached = false;
   private hookedDuringSession = false;
   private unwatchSession: (() => void) | null = null;
+  private unwatchPlaylistToggle: (() => void) | null = null;
   /** Bumped by each rebuild; an older rebuild that is still pending yields. */
   private rebuildRequest = 0;
   private inFlight: { continuation: string; generation: number } | undefined;
@@ -110,6 +115,9 @@ export class FullShuffle {
     this.shuffleWasOwnProperty = Object.hasOwn(queue, 'shuffle');
     this.shuffleHook = () => this.toggleShuffle();
     queue.shuffle = this.shuffleHook;
+    this.unwatchPlaylistToggle = this.page.watchPlaylistToggle(
+      this.onPlaylistToggle,
+    );
 
     if (!this.state.isGenerating) {
       this.afterQueueGenerated().catch(this.page.log);
@@ -121,6 +129,8 @@ export class FullShuffle {
     this.detached = true;
     this.unwatchSession?.();
     this.unwatchSession = null;
+    this.unwatchPlaylistToggle?.();
+    this.unwatchPlaylistToggle = null;
     const queue = this.queueEl.queue;
 
     // If another plugin (Music Together) wrapped ours, leave our hooks in its
@@ -144,17 +154,37 @@ export class FullShuffle {
     this.generation++;
   }
 
-  // A session that was running when we attached restores the dispatch it
-  // found when it ends, which drops our hook; put it back.
+  // Loading stops during a session; pick it up again when the session ends. A
+  // session that was running when we attached also restores the dispatch it
+  // found, which drops our hook; put it back.
   private readonly onSessionChange = () => {
-    if (this.detached || !this.store || this.page.musicTogetherSession()) return;
-    if (!this.hookedDuringSession) return;
+    if (this.detached || !this.store || this.page.musicTogetherSession())
+      return;
+    const repairHook = this.hookedDuringSession;
     this.hookedDuringSession = false;
-    if (this.store.dispatch !== this.dispatchHook) {
+    if (repairHook && this.store.dispatch !== this.dispatchHook) {
       this.originalDispatch = this.store.dispatch;
       this.store.dispatch = this.dispatchHook!;
     }
     this.loadRest().catch(this.page.log);
+  };
+
+  // YouTube Music only saves that button as a setting for the next play, so
+  // apply it to the playing queue and to the remembered choice too.
+  private readonly onPlaylistToggle = (
+    enable: boolean,
+    playlistId: string | null,
+  ) => {
+    if (this.detached) return;
+    if (
+      playlistId === this.api.getPlaylistId() &&
+      this.state.items.length > 0 &&
+      this.state.shuffleEnabled !== enable
+    ) {
+      this.queueEl!.queue.shuffle();
+    } else if (this.config.keepShuffle) {
+      this.saveConfig({ shuffleWanted: enable });
+    }
   };
 
   private get state() {

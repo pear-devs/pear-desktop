@@ -92,6 +92,8 @@ const setup = ({
   let nativeShuffles = 0;
   let session = false;
   let onSession: (() => void) | undefined;
+  let onPlaylistToggle: ((on: boolean, id: string | null) => void) | undefined;
+  const saved: object[] = [];
   const queue = {
     store: { store },
     continuation: continuation ?? undefined,
@@ -125,7 +127,7 @@ const setup = ({
       ...config,
     },
     api,
-    () => {},
+    (conf) => saved.push(conf),
     {
       queueElement: () => queueElement,
       app: () => app,
@@ -134,6 +136,10 @@ const setup = ({
       watchSession: (listener) => {
         onSession = listener;
         return () => (onSession = undefined);
+      },
+      watchPlaylistToggle: (listener) => {
+        onPlaylistToggle = listener;
+        return () => (onPlaylistToggle = undefined);
       },
       fetchTimeoutMs: 50,
     },
@@ -147,6 +153,9 @@ const setup = ({
     items: () => idsOf(state.queue.items),
     nativeShuffles: () => nativeShuffles,
     shuffleEnabled: () => state.queue.shuffleEnabled,
+    saved,
+    clickPlaylistToggle: (on: boolean, id: string | null = 'PL1') =>
+      onPlaylistToggle?.(on, id),
     setSession: (on: boolean) => {
       session = on;
       onSession?.();
@@ -317,4 +326,61 @@ test('the last shuffle toggle wins when responses arrive out of order', async ()
   await settle();
   expect(env.shuffleEnabled()).toBe(false);
   expect(env.items()).toEqual(['a', 'b']);
+});
+
+test('the playlist page button shuffles the playing queue', async () => {
+  const env = setup({
+    continuation: null,
+    respond: () => Promise.resolve(watchNext([item('b'), item('a')])),
+  });
+  env.plugin.attach();
+  await settle();
+  env.clickPlaylistToggle(true);
+  await settle();
+  expect(env.shuffleEnabled()).toBe(true);
+  expect(env.items()).toEqual(['b', 'a']);
+  // Already on: a button that was out of step must not turn it off.
+  env.clickPlaylistToggle(true);
+  await settle();
+  expect(env.shuffleEnabled()).toBe(true);
+  expect(env.requests).toHaveLength(1);
+});
+
+test('the button of another playlist only changes the remembered choice', async () => {
+  const env = setup({ continuation: null, config: { keepShuffle: true } });
+  env.plugin.attach();
+  await settle();
+  env.clickPlaylistToggle(true, 'PL2');
+  await settle();
+  expect(env.saved).toEqual([{ shuffleWanted: true }]);
+  expect(env.requests).toHaveLength(0);
+  expect(env.shuffleEnabled()).toBe(false);
+  env.plugin.detach();
+  env.clickPlaylistToggle(false, 'PL2');
+  expect(env.saved).toHaveLength(1);
+});
+
+test('resumes loading when a session that started later ends', async () => {
+  let answer = (_: unknown) => {};
+  const env = setup({
+    respond: () => new Promise((resolve) => (answer = resolve)),
+  });
+  env.plugin.attach();
+  await settle();
+  // A session starts while a batch is being fetched, wrapping our dispatch.
+  const ours = env.store.dispatch;
+  env.store.dispatch = (action) => ours(action);
+  env.setSession(true);
+  answer(page([item('c')]));
+  await settle();
+  expect(env.items()).toEqual(['a', 'b']);
+  expect(env.queue.continuation).toBe('c1');
+  // It ends and restores our dispatch.
+  env.store.dispatch = ours;
+  env.setSession(false);
+  await settle();
+  expect(env.requests).toHaveLength(2);
+  answer(page([item('c')]));
+  await settle();
+  expect(env.items()).toEqual(['a', 'b', 'c']);
 });

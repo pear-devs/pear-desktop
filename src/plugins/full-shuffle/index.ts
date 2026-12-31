@@ -13,6 +13,10 @@ import type { QueueElement } from '@/types/queue';
 
 export type { FullShufflePluginConfig };
 
+type ToggleButtonElement = HTMLElement & {
+  data?: { isToggled?: boolean; defaultIcon?: { iconType?: string } };
+};
+
 const log = (...args: unknown[]) =>
   console.log(LoggerPrefix, '[full-shuffle]', ...args);
 
@@ -30,6 +34,22 @@ const page: Page = {
       attributeFilter: ['music-together-session'],
     });
     return () => observer.disconnect();
+  },
+  watchPlaylistToggle: (listener) => {
+    const onClick = (event: MouseEvent) => {
+      if (!(event.target instanceof Element)) return;
+      const data = event.target.closest<ToggleButtonElement>(
+        'ytmusic-responsive-header-renderer ytmusic-toggle-button-renderer',
+      )?.data;
+      if (data?.defaultIcon?.iconType !== 'MUSIC_SHUFFLE') return;
+      listener(
+        !data.isToggled,
+        new URLSearchParams(location.search).get('list'),
+      );
+    };
+    // Capture: read the state before the button flips it.
+    document.addEventListener('click', onClick, true);
+    return () => document.removeEventListener('click', onClick, true);
   },
   fetchTimeoutMs: DEFAULT_FETCH_TIMEOUT_MS,
 };
