@@ -11,7 +11,13 @@
       <marquee id="music-together-permission-label">
         <pear-trans
           key="plugins.music-together.menu.permission.playlist"
-          style="color: rgba(255, 255, 255, 0.75)"
+          style="
+            color: color-mix(
+              in srgb,
+              var(--ytmusic-text-primary, #fff) 75%,
+              transparent
+            );
+          "
         ></pear-trans>
       </marquee>
     </div>
