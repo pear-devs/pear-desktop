@@ -384,3 +384,68 @@ test('resumes loading when a session that started later ends', async () => {
   await settle();
   expect(env.items()).toEqual(['a', 'b', 'c']);
 });
+
+test('starts loading when the option is turned on during playback', async () => {
+  const env = setup({
+    config: { loadWholePlaylist: false },
+    respond: () => Promise.resolve(page([item('c')])),
+  });
+  env.plugin.attach();
+  await settle();
+  expect(env.requests).toHaveLength(0);
+  env.plugin.setConfig({
+    enabled: true,
+    loadWholePlaylist: true,
+    keepShuffle: false,
+    shuffleWanted: false,
+    maxTracks: 5000,
+  });
+  await settle();
+  expect(env.items()).toEqual(['a', 'b', 'c']);
+});
+
+test('the playlist page button cancels an automatic shuffle under way', async () => {
+  const pending: ((value: unknown) => void)[] = [];
+  const env = setup({
+    config: { keepShuffle: true, shuffleWanted: true },
+    respond: () => new Promise((resolve) => pending.push(resolve)),
+  });
+  env.plugin.attach();
+  await settle();
+  expect(pending).toHaveLength(1);
+  env.clickPlaylistToggle(false);
+  await settle();
+  // The kept queue goes on loading.
+  expect(env.requests.at(-1)).toEqual({ continuation: 'c1' });
+  pending[0](watchNext([item('b'), item('a')]));
+  pending[1](page([item('c')]));
+  await settle();
+  expect(env.shuffleEnabled()).toBe(false);
+  expect(env.items()).toEqual(['a', 'b', 'c']);
+  expect(env.saved).toEqual([{ shuffleWanted: false }]);
+});
+
+test('finishes a toggle that a session interrupted', async () => {
+  const pending: ((value: unknown) => void)[] = [];
+  const env = setup({
+    continuation: null,
+    respond: () => new Promise((resolve) => pending.push(resolve)),
+  });
+  env.plugin.attach();
+  await settle();
+  env.queue.shuffle();
+  const ours = env.store.dispatch;
+  env.store.dispatch = (action) => ours(action);
+  env.setSession(true);
+  pending[0](watchNext([item('b'), item('a')]));
+  await settle();
+  expect(env.items()).toEqual(['a', 'b']);
+  env.store.dispatch = ours;
+  env.setSession(false);
+  await settle();
+  pending[1](watchNext([item('b'), item('a')]));
+  await settle();
+  expect(env.shuffleEnabled()).toBe(true);
+  expect(env.items()).toEqual(['b', 'a']);
+  expect(env.nativeShuffles()).toBe(0);
+});

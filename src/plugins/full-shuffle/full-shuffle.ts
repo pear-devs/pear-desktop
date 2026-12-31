@@ -72,6 +72,10 @@ export class FullShuffle {
   private unwatchPlaylistToggle: (() => void) | null = null;
   /** Bumped by each rebuild; an older rebuild that is still pending yields. */
   private rebuildRequest = 0;
+  /** Shuffle state the rebuild being fetched will set. */
+  private pendingShuffle: boolean | undefined;
+  /** A toggle whose rebuild a Music Together session cut short. */
+  private unfinishedToggle: { enable: boolean; generation: number } | undefined;
   private inFlight: { continuation: string; generation: number } | undefined;
 
   /** Bumped whenever the queue is replaced; stale async work checks it. */
@@ -87,7 +91,10 @@ export class FullShuffle {
   ) {}
 
   setConfig(config: FullShufflePluginConfig) {
+    const startLoading =
+      config.loadWholePlaylist && !this.config.loadWholePlaylist;
     this.config = config;
+    if (startLoading) this.loadRest().catch(this.page.log);
   }
 
   private saveConfig(conf: SavedConfig) {
@@ -166,8 +173,23 @@ export class FullShuffle {
       this.originalDispatch = this.store.dispatch;
       this.store.dispatch = this.dispatchHook!;
     }
-    this.loadRest().catch(this.page.log);
+    this.resumeAfterSession().catch(this.page.log);
   };
+
+  private async resumeAfterSession() {
+    const toggle = this.unfinishedToggle;
+    this.unfinishedToggle = undefined;
+    if (
+      toggle &&
+      toggle.generation === this.generation &&
+      toggle.enable === this.state.shuffleEnabled &&
+      this.isActive() &&
+      (await this.finishToggle(toggle.enable))
+    ) {
+      return;
+    }
+    return this.loadRest();
+  }
 
   // YouTube Music only saves that button as a setting for the next play, so
   // apply it to the playing queue and to the remembered choice too.
@@ -176,14 +198,22 @@ export class FullShuffle {
     playlistId: string | null,
   ) => {
     if (this.detached) return;
-    if (
-      playlistId === this.api.getPlaylistId() &&
-      this.state.items.length > 0 &&
-      this.state.shuffleEnabled !== enable
-    ) {
+    const isPlaying =
+      playlistId === this.api.getPlaylistId() && this.state.items.length > 0;
+    if (isPlaying && this.state.shuffleEnabled !== enable) {
       this.queueEl!.queue.shuffle();
-    } else if (this.config.keepShuffle) {
-      this.saveConfig({ shuffleWanted: enable });
+      return;
+    }
+    if (this.config.keepShuffle) this.saveConfig({ shuffleWanted: enable });
+    // Shuffle is being turned the other way right now: keep the queue as it is.
+    if (
+      isPlaying &&
+      this.pendingShuffle !== undefined &&
+      this.pendingShuffle !== enable
+    ) {
+      this.rebuildRequest++;
+      this.pendingShuffle = undefined;
+      this.loadRest().catch(this.page.log);
     }
   };
 
@@ -218,15 +248,25 @@ export class FullShuffle {
 
     this.dispatch({ type: 'SET_SHUFFLE_ENABLED', payload: enable });
 
+    if (await this.finishToggle(enable)) return undefined;
+    return nativeToggle();
+  }
+
+  /** Rebuilds the queue for a flag that is already set; undoes it on failure. */
+  private async finishToggle(enable: boolean): Promise<boolean> {
     let result: RebuildResult = 'failed';
     try {
       result = await this.rebuildAroundCurrent(enable);
     } catch (error) {
       this.page.log('shuffle toggle failed', error);
     }
-    if (result !== 'failed' || !this.isActive()) return undefined;
+    if (result !== 'failed') return true;
+    if (!this.isActive()) {
+      this.unfinishedToggle = { enable, generation: this.generation };
+      return true;
+    }
     this.dispatch({ type: 'SET_SHUFFLE_ENABLED', payload: !enable });
-    return nativeToggle();
+    return false;
   }
 
   private dispatch(action: Action) {
@@ -306,6 +346,7 @@ export class FullShuffle {
 
     const generation = this.generation;
     const request = ++this.rebuildRequest;
+    this.pendingShuffle = shuffle;
     const superseded = () =>
       generation !== this.generation || request !== this.rebuildRequest;
     let parsed: ParsedPanel;
@@ -326,9 +367,12 @@ export class FullShuffle {
       if (superseded()) return 'superseded';
       this.page.log('could not rebuild queue', error);
       return 'failed';
+    } finally {
+      if (request === this.rebuildRequest) this.pendingShuffle = undefined;
     }
 
-    if (superseded() || !this.isActive()) return 'superseded';
+    if (superseded()) return 'superseded';
+    if (!this.isActive()) return 'failed';
 
     const index = indexOfEntry(parsed.items, current, videoId);
     if (

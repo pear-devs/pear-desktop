@@ -108,4 +108,6 @@ test('finds the same entry of a video added twice', () => {
   const items = [entry('s1'), track('b'), entry('s2')];
   expect(indexOfEntry(items, entry('s2'), 'a')).toBe(2);
   expect(indexOfEntry(items, track('a'), 'a')).toBe(0);
+  // The playing entry is not in this batch; its double must not be replaced.
+  expect(indexOfEntry([entry('s1')], entry('s2'), 'a')).toBe(-1);
 });

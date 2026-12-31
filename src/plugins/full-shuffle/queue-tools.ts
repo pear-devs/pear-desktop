@@ -102,9 +102,13 @@ export const indexOfEntry = (
   const bySetId = setId
     ? items.findIndex((it) => videoRenderer(it)?.playlistSetVideoId === setId)
     : -1;
-  return bySetId >= 0
-    ? bySetId
-    : items.findIndex((item) => hasVideo(item, videoId));
+  if (bySetId >= 0) return bySetId;
+  // Never another entry of the same video: that one would be lost.
+  return items.findIndex(
+    (item) =>
+      hasVideo(item, videoId) &&
+      !(setId && videoRenderer(item)?.playlistSetVideoId),
+  );
 };
 
 // `selectedItemIndex` can be stale; the entry's `selected` flag isn't. The
