@@ -478,6 +478,32 @@ const main = async () => {
     },
   );
 
+  // Workaround: close leftover dropdown menus when a dialog opens so Polymer's
+  // iron-scroll-manager does not block mouse-wheel scrolling inside the dialog
+  document.addEventListener(
+    'iron-overlay-opened',
+    (event) => {
+      const openedOverlay = event.target;
+      if (
+        !(openedOverlay instanceof HTMLElement) ||
+        openedOverlay.tagName !== 'TP-YT-PAPER-DIALOG'
+      ) {
+        return;
+      }
+
+      const dropdowns = document.querySelectorAll<
+        HTMLElement & { opened?: boolean; close?: () => void }
+      >('tp-yt-iron-dropdown');
+
+      for (const dropdown of dropdowns) {
+        if (dropdown.opened && !openedOverlay.contains(dropdown)) {
+          dropdown.close?.();
+        }
+      }
+    },
+    { capture: true },
+  );
+
   // Wait for complete load of the api
   await listenForApiLoad();
 
