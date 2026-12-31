@@ -149,6 +149,19 @@ export class FullShuffle {
     this.unwatchSession = null;
     this.unwatchPlaylistToggle?.();
     this.unwatchPlaylistToggle = null;
+    // A toggle still being fetched has set the flag but not the queue.
+    if (
+      this.baseline?.generation === this.generation &&
+      this.baseline.shuffled !== this.state.shuffleEnabled &&
+      !this.page.musicTogetherSession()
+    ) {
+      this.dispatch({
+        type: 'SET_SHUFFLE_ENABLED',
+        payload: this.baseline.shuffled,
+      });
+    }
+    this.baseline = undefined;
+    this.unfinishedToggle = undefined;
     const queue = this.queueEl.queue;
 
     // If another plugin (Music Together) wrapped ours, leave our hooks in its
@@ -472,14 +485,13 @@ export class FullShuffle {
       return 'edited';
     }
 
-    const index = indexOfEntry(parsed.items, current, videoId);
-    if (
-      index < 0 ||
-      !this.state.items.includes(current) ||
-      this.api.getVideoData()?.video_id !== playingId
-    ) {
-      return 'failed';
+    // Another song started meanwhile: build the queue around that one.
+    if (this.api.getVideoData()?.video_id !== playingId) {
+      return this.rebuildAroundCurrent(shuffle);
     }
+
+    const index = indexOfEntry(parsed.items, current, videoId);
+    if (index < 0 || !this.state.items.includes(current)) return 'failed';
     const queueItems = [...parsed.items];
     queueItems[index] = current;
 

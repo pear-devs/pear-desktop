@@ -90,6 +90,7 @@ const setup = ({
     },
   } as unknown as Store;
   let nativeShuffles = 0;
+  let playing = 'a';
   let session = false;
   let onSession: (() => void) | undefined;
   let onPlaylistToggle: ((on: boolean, id: string | null) => void) | undefined;
@@ -115,7 +116,7 @@ const setup = ({
   } as unknown as MusicPlayerAppElement;
   const api = {
     getPlaylistId: () => 'PL1',
-    getVideoData: () => ({ video_id: 'a' }),
+    getVideoData: () => ({ video_id: playing }),
   } as unknown as MusicPlayer;
   const plugin = new FullShuffle(
     {
@@ -154,6 +155,7 @@ const setup = ({
     nativeShuffles: () => nativeShuffles,
     shuffleEnabled: () => state.queue.shuffleEnabled,
     saved,
+    play: (id: string) => (playing = id),
     clickPlaylistToggle: (on: boolean, id: string | null = 'PL1') =>
       onPlaylistToggle?.(on, id),
     setSession: (on: boolean) => {
@@ -638,3 +640,41 @@ for (const [name, inSession, batchFirst] of [
     expect(env.shuffleEnabled()).toBe(false);
   });
 }
+
+for (const automatic of [false, true]) {
+  test(`shuffles around the song that started meanwhile (${automatic ? 'automatic' : 'toggle'})`, async () => {
+    const env = pendingSetup({
+      config: { keepShuffle: automatic, shuffleWanted: automatic },
+    });
+    env.plugin.attach();
+    await settle();
+    if (!automatic) env.queue.shuffle();
+    const playing = env.queue.getItems()[1];
+    env.play('b');
+    env.pending[0](watchNext([item('a'), item('b')]));
+    await settle();
+    expect(env.requests.at(-1)).toMatchObject({ videoId: 'b' });
+    env.pending[1](watchNext([item('b'), item('a')]));
+    await settle();
+    expect(env.items()).toEqual(['b', 'a']);
+    // The same entry, so playback goes on.
+    expect(env.queue.getItems()[0]).toBe(playing);
+    expect(env.shuffleEnabled()).toBe(true);
+    expect(env.nativeShuffles()).toBe(0);
+  });
+}
+
+test('detaching during a toggle restores the shuffle state', async () => {
+  const env = pendingSetup();
+  env.plugin.attach();
+  await settle();
+  env.queue.shuffle();
+  expect(env.shuffleEnabled()).toBe(true);
+  env.plugin.detach();
+  expect(env.shuffleEnabled()).toBe(false);
+  env.pending[0](watchNext([item('b'), item('a')]));
+  await settle();
+  expect(env.shuffleEnabled()).toBe(false);
+  expect(env.items()).toEqual(['a', 'b']);
+  expect(env.nativeShuffles()).toBe(0);
+});
