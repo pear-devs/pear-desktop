@@ -5,6 +5,7 @@ import { backdropLuminance, wantsLightText } from './backdrop';
 import {
   collectThemedVariables,
   DARK_ATTR,
+  DARK_SELECTOR,
   LIGHT_ATTR,
   lightRules,
   parseColor,
@@ -20,10 +21,21 @@ export type SystemThemePluginConfig = {
 };
 
 const STYLE_ID = 'pear-system-theme';
-// Only the artist photo; other backdrops (home) turn light with the page.
-const PHOTO_HEADER = 'ytmusic-immersive-header-renderer';
+// Only artist photos and channel banners; other backdrops (home) turn light
+// with the page.
+const PHOTO_HEADER =
+  ':is(ytmusic-immersive-header-renderer, ytmusic-visual-header-renderer)';
 // Text on the photo that follows how bright the photo is behind it.
 const PHOTO_TEXT = `${PHOTO_HEADER} h1, ${PHOTO_HEADER} .subtitle-container`;
+// Darkens the top of the photo behind the see-through top bar.
+const PHOTO_SHADE = `${PHOTO_HEADER}:has(> ytmusic-fullbleed-thumbnail-renderer)::before{content:"";position:absolute;inset:0 0 auto;height:180px;z-index:1;pointer-events:none;background:linear-gradient(rgba(0,0,0,0.55),rgba(0,0,0,0))}`;
+const PHOTO_SEARCH = ['.search-box', 'input', 'input::placeholder']
+  .map((el) => `html[${LIGHT_ATTR}] [${DARK_ATTR}] ytmusic-search-box ${el}`)
+  .join(',');
+// YouTube covers a hovered card, title included, with a 60% black layer; only
+// shade the top, behind the pin and the menu button.
+const CARD_HOVER =
+  '.ytLockupViewModelMetadataOnThumbnail .ytThumbnailHoverOverlayViewModelHostActionButton{background:linear-gradient(rgba(0,0,0,0.5),rgba(0,0,0,0) 45%)}';
 const MEASURE = 'system-theme:measure';
 
 type Box = {
@@ -87,9 +99,7 @@ const textArea = (part: Element) => {
 
 /** Where the part's text and icons are, plus their colour to look past. */
 const boxOf = (part: Element): Box | null => {
-  const box = part.matches(PHOTO_TEXT)
-    ? textArea(part)
-    : part.getBoundingClientRect();
+  const box = textArea(part);
   if (!box) return null;
   const x = Math.max(0, Math.round(box.left));
   const y = Math.max(0, Math.round(box.top));
@@ -131,6 +141,8 @@ class LightTheme {
   >();
   private readonly themed = new Set<string>();
   private readonly darkValues = new Map<string, string>();
+  /** Not set on the page root; only a new stylesheet can change that. */
+  private readonly withoutDarkValue = new Set<string>();
   private logoRule = '';
   private logoState: 'idle' | 'loading' | 'done' = 'idle';
   private light = false;
@@ -213,9 +225,10 @@ class LightTheme {
   }
 
   /**
-   * The artist photo can be dark or bright. The title on it, and the top bar
-   * and narrow side menu (see-through until the page scrolls), get light or
-   * dark text from how bright the photo is right behind them.
+   * The top bar and narrow side menu are see-through until the page scrolls;
+   * over the artist photo they get light text on a shade (PHOTO_SHADE). The
+   * title sits where the photo fades out, so it gets light or dark text from
+   * how bright the photo is right behind it.
    */
   private readonly updateTopBar = () => {
     const run = ++this.measureRun;
@@ -245,8 +258,12 @@ class LightTheme {
     const onPhoto: Element[] = [];
     const boxes: Box[] = [];
     for (const { part, seeThrough } of parts) {
-      const box =
-        photoPage && seeThrough && overPhoto(part) ? boxOf(part) : null;
+      const onTop = photoPage && seeThrough && overPhoto(part);
+      if (onTop && !part.matches(PHOTO_TEXT)) {
+        part.setAttribute(DARK_ATTR, '');
+        continue;
+      }
+      const box = onTop ? boxOf(part) : null;
       if (box) {
         onPhoto.push(part);
         boxes.push(box);
@@ -344,6 +361,7 @@ class LightTheme {
         entry = { rules: readRules(rules) };
         collectThemedVariables(entry.rules, this.themed);
         this.sheets.set(sheet, entry);
+        this.withoutDarkValue.clear();
       }
       live.push(entry);
     }
@@ -369,12 +387,15 @@ class LightTheme {
     const css = [
       ...generated,
       this.logoRule,
+      `html[${LIGHT_ATTR}] ${PHOTO_SHADE}`,
+      `html[${LIGHT_ATTR}] ${CARD_HOVER}`,
       // A soft halo in the opposite colour keeps photo text readable on busy
       // photos; on a plain backdrop it is the backdrop colour and invisible.
       `html[${LIGHT_ATTR}] :is(${PHOTO_TEXT}){text-shadow:0 0 12px rgba(255,255,255,0.7)}`,
       `html[${LIGHT_ATTR}] :is(${PHOTO_TEXT})[${DARK_ATTR}]{text-shadow:0 0 12px rgba(0,0,0,0.6)}`,
       // `color` too: text that inherits it from a light parent.
-      `html[${LIGHT_ATTR}] [${DARK_ATTR}]{${darkVariables};color:var(--ytmusic-text-primary)}`,
+      `html[${LIGHT_ATTR}] ${DARK_SELECTOR}{${darkVariables};color:var(--ytmusic-text-primary)}`,
+      `${PHOTO_SEARCH}{color:rgba(255,255,255,0.85)}`,
     ].join('\n');
     if (this.style.textContent !== css) this.style.textContent = css;
     if (document.head.lastElementChild !== this.style) {
@@ -386,7 +407,7 @@ class LightTheme {
   /** Reads variables as the dark page computes them. */
   private readDarkValues(names: Set<string>) {
     const missing = Array.from(names).filter(
-      (name) => !this.darkValues.has(name),
+      (name) => !this.darkValues.has(name) && !this.withoutDarkValue.has(name),
     );
     if (!missing.length) return;
     const html = document.documentElement;
@@ -399,6 +420,7 @@ class LightTheme {
     for (const name of missing) {
       const value = style.getPropertyValue(name).trim();
       if (value) this.darkValues.set(name, value);
+      else this.withoutDarkValue.add(name);
     }
     if (wasLight) {
       html.setAttribute(LIGHT_ATTR, '');

@@ -1,5 +1,9 @@
 // Every rule that sets a colour gets a twin under `html[pear-light]` with the
 // colour flipped. Brand colours stay; pale accents get darker.
+//
+// A twin is exactly as strong as its original and comes later in the document,
+// so rules that need no twin (`:hover { background: var(--x) }`) still win over
+// the twins of more general ones.
 
 export const LIGHT_ATTR = 'pear-light';
 
@@ -107,6 +111,10 @@ export const lightColor = (input: string, fade = false): string => {
 
 const COLOR_RE =
   /#[0-9a-f]{3,8}\b|rgba?\([^)]*\)|(?<![-\w])(?:white|black)(?![-\w])/gi;
+// Repeated even when unchanged: at equal strength, the twin of an earlier rule
+// would win over a later original.
+const REPEATED =
+  /#[0-9a-f]{3,8}\b|rgba?\(|var\(|(?<![-\w])(?:transparent|white|black|inherit|currentcolor)(?![-\w])/i;
 const COLOR_PROPS =
   /^(--|color$|background|border|outline-color$|fill$|stroke$|caret-color$|text-decoration-color$|column-rule-color$)/;
 // Things drawn over pictures or video keep their dark look.
@@ -119,8 +127,15 @@ const FADE_TARGET =
 
 // Parts of the page that stay dark in light mode.
 export const DARK_ATTR = 'pear-dark';
+// Text and icons drawn on artwork: speed dial cards, badges and play icons.
+const ON_ARTWORK = [
+  '.ytLockupViewModelMetadataOnThumbnail',
+  'yt-thumbnail-view-model',
+];
+const DARK_PARTS = [`[${DARK_ATTR}]`, ...ON_ARTWORK];
+export const DARK_SELECTOR = `:is(${DARK_PARTS.join(', ')})`;
 // Wrapped in :where() so it adds no specificity.
-const NOT_DARK = `:where(:not([${DARK_ATTR}], [${DARK_ATTR}] *))`;
+const NOT_DARK = `:where(:not(${DARK_PARTS.flatMap((part) => [part, `${part} *`]).join(', ')}))`;
 
 // The "overlay" button style is meant for buttons over pictures, but the
 // player bar uses it on a plain surface.
@@ -203,9 +218,8 @@ const scopePart = (selector: string, within?: string) => {
   const pseudo = PSEUDO_ELEMENT.exec(selector);
   const at = pseudo ? pseudo.index : selector.length;
   const scoped = `${selector.slice(0, at)}${NOT_DARK}${selector.slice(at)}`;
-  const prefix = within
-    ? `html[${LIGHT_ATTR}] ${within}`
-    : `html[${LIGHT_ATTR}]`;
+  const light = `:where(html[${LIGHT_ATTR}])`;
+  const prefix = within ? `${light} ${within}` : light;
   return `${prefix} ${scoped}`;
 };
 
@@ -243,16 +257,17 @@ const lightDeclarations = (
     }
     const fade = value.includes('gradient') && FADE_TARGET.test(value);
     const light = value.replace(COLOR_RE, (m) => lightColor(m, fade));
-    if (light === value) continue;
+    const changed = light !== value;
+    if (!changed && !REPEATED.test(value)) continue;
     out.push(`${prop}:${light}${important ? ' !important' : ''}`);
-    if (prop.startsWith('--')) variables.push(prop);
+    if (changed && prop.startsWith('--')) variables.push(prop);
   }
   return { text: out.join(';'), variables };
 };
 
 export type LightOutput = {
   rules: string[];
-  /** Page-wide variables the light rules change. */
+  /** Page-wide variables the light rules change, directly or by reference. */
   rootVariables: string[];
 };
 
@@ -282,6 +297,16 @@ export const lightRules = (
       (stripped === part ? plain : overlayButtons).push(part);
     }
     if (!plain.length && !overlayButtons.length) continue;
+
+    // `--text: var(--white)` is resolved on the page root, so parts that stay
+    // dark would inherit its light value.
+    if (plain.some((part) => ROOT.test(part))) {
+      for (const [prop, value] of rule.declarations) {
+        if (prop.startsWith('--') && value.includes('var(')) {
+          out.rootVariables.push(prop);
+        }
+      }
+    }
 
     const { text, variables } = lightDeclarations(rule.declarations, themed);
     if (!text) continue;

@@ -38,31 +38,35 @@ test('brand colours stay, pale accents get darker', () => {
   expect(lightColor('#3ea6ff')).toBe('rgb(0,115,214)');
 });
 
-const notDark = ':where(:not([pear-dark], [pear-dark] *))';
+const notDark =
+  ':where(:not([pear-dark], [pear-dark] *, ' +
+  '.ytLockupViewModelMetadataOnThumbnail, ' +
+  '.ytLockupViewModelMetadataOnThumbnail *, ' +
+  'yt-thumbnail-view-model, yt-thumbnail-view-model *))';
 
 test('scopes selectors under the light attribute', () => {
   expect(scopeSelector('html, :root, a.b > c')).toBe(
-    `html[pear-light], html[pear-light], html[pear-light] a.b > c${notDark}`,
+    `html[pear-light], html[pear-light], :where(html[pear-light]) a.b > c${notDark}`,
   );
   expect(scopeSelector('html[dark] x')).toBe('html[pear-light][dark] x');
   expect(scopeSelector('html5-video')).toBe(
-    `html[pear-light] html5-video${notDark}`,
+    `:where(html[pear-light]) html5-video${notDark}`,
   );
 });
 
 test('keeps pseudo-elements at the end of a selector', () => {
   expect(scopeSelector('a:hover::before')).toBe(
-    `html[pear-light] a:hover${notDark}::before`,
+    `:where(html[pear-light]) a:hover${notDark}::before`,
   );
   expect(scopeSelector('p:first-line')).toBe(
-    `html[pear-light] p${notDark}:first-line`,
+    `:where(html[pear-light]) p${notDark}:first-line`,
   );
 });
 
 test('scopes rules to a container when asked', () => {
   expect(scopeSelector('.a, .b', 'ytmusic-miniplayer')).toBe(
-    `html[pear-light] ytmusic-miniplayer .a${notDark}, ` +
-      `html[pear-light] ytmusic-miniplayer .b${notDark}`,
+    `:where(html[pear-light]) ytmusic-miniplayer .a${notDark}, ` +
+      `:where(html[pear-light]) ytmusic-miniplayer .b${notDark}`,
   );
 });
 
@@ -74,7 +78,7 @@ test('splits selector lists only at top-level commas', () => {
     '.c\\,d',
   ]);
   expect(scopeSelector('a:has(> .x, > .y)')).toBe(
-    `html[pear-light] a:has(> .x, > .y)${notDark}`,
+    `:where(html[pear-light]) a:has(> .x, > .y)${notDark}`,
   );
 });
 
@@ -97,8 +101,8 @@ test('places each part of a selector list on its own', () => {
     new Set(),
   );
   expect(rules).toEqual([
-    `html[pear-light] .foo${notDark}{color:rgb(15,15,15)}`,
-    `html[pear-light] ytmusic-miniplayer .ytSpecButtonShapeNextOverlay.x${notDark}{color:rgb(15,15,15)}`,
+    `:where(html[pear-light]) .foo${notDark}{color:rgb(15,15,15)}`,
+    `:where(html[pear-light]) ytmusic-miniplayer .ytSpecButtonShapeNextOverlay.x${notDark}{color:rgb(15,15,15)}`,
   ]);
 });
 
@@ -116,7 +120,7 @@ test('leaves variables the page themes itself alone', () => {
   const { rules, rootVariables } = lightRules(sheet, themed);
   // No twin for the dark branch or for the themed variable.
   expect(rules).toEqual([
-    `html[pear-light] [light]${notDark}, html[pear-light]{--ytmusic-bg:rgb(253,253,253)}`,
+    `:where(html[pear-light]) [light]${notDark}, html[pear-light]{--ytmusic-bg:rgb(253,253,253)}`,
   ]);
   expect(rootVariables).toEqual(['--ytmusic-bg']);
 });
@@ -133,6 +137,39 @@ test('keeps @media conditions and !important', () => {
     new Set(),
   );
   expect(rules).toEqual([
-    `@media (min-width: 600px){html[pear-light] .a${notDark}{background:rgb(235,235,235) !important}}`,
+    `@media (min-width: 600px){:where(html[pear-light]) .a${notDark}{background:rgb(235,235,235) !important}}`,
   ]);
+});
+
+test('repeats unchanged colours so an earlier twin does not win', () => {
+  const { rules } = lightRules(
+    [
+      style('.button', [['background-color', '#fff']]),
+      style('.playing .button', [['background-color', 'rgba(0, 0, 0, 0)']]),
+      style('.off .button', [['background-color', 'transparent']]),
+      style('.button:hover', [['background-color', 'var(--hover)']]),
+      style('.plain', [['border-top-width', '1px']]),
+    ],
+    new Set(),
+  );
+  expect(rules).toEqual([
+    `:where(html[pear-light]) .button${notDark}{background-color:rgb(15,15,15)}`,
+    `:where(html[pear-light]) .playing .button${notDark}{background-color:rgba(0, 0, 0, 0)}`,
+    `:where(html[pear-light]) .off .button${notDark}{background-color:transparent}`,
+    `:where(html[pear-light]) .button:hover${notDark}{background-color:var(--hover)}`,
+  ]);
+});
+
+test('reports page variables that only refer to a changed one', () => {
+  const { rootVariables } = lightRules(
+    [
+      style('html', [
+        ['--white', '#fff'],
+        ['--text', 'var(--white)'],
+      ]),
+      style('.a', [['--local', 'var(--white)']]),
+    ],
+    new Set(),
+  );
+  expect(rootVariables.sort()).toEqual(['--text', '--white']);
 });
