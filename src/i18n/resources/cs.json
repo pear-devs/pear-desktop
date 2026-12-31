@@ -497,6 +497,13 @@
         }
       }
     },
+    "do-not-track": {
+      "description": "Ve výchozím nastavení blokovat veškeré sledování",
+      "menu": {
+        "blocker": "Blokátor"
+      },
+      "name": "Zamezit sledování"
+    },
     "downloader": {
       "backend": {
         "dialog": {
@@ -835,6 +842,24 @@
         "not-found": "⚠️ Pro tuto skladbu nebyl nalezen žádný text."
       },
       "menu": {
+        "convert-chinese-character": {
+          "label": "Převést čínský znak",
+          "submenu": {
+            "disabled": {
+              "label": "Zakázáno",
+              "tooltip": "Zakázat převod čínských znaků"
+            },
+            "simplified-to-traditional": {
+              "label": "Zjednodušené na tradiční",
+              "tooltip": "Převést zjednodušenou čínštinu na tradiční čínštinu"
+            },
+            "traditional-to-simplified": {
+              "label": "Tradiční na zjednodušené",
+              "tooltip": "Převést tradiční čínštinu na zjednodušenou čínštinu"
+            }
+          },
+          "tooltip": "Převést Čínský symbol na Tradiční nebo Zjednodušený"
+        },
         "default-text-string": {
           "label": "Výchozí znak mezi texty",
           "tooltip": "Vyberte výchozí znak pro mezeru mezi texty"
@@ -918,9 +943,14 @@
           "label": "Typ",
           "submenu": {
             "acrylic": "Akryl",
+            "content": "Obsah",
+            "fullscreen-ui": "Rozhraní na celou obrazovku",
             "mica": "Mica",
             "none": "Žádné",
-            "tabbed": "Záložkovaný"
+            "tabbed": "Záložkovaný",
+            "under-page": "Podstránka",
+            "under-window": "Podokno",
+            "window": "Okno"
           }
         }
       },

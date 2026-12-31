@@ -498,7 +498,11 @@
       }
     },
     "do-not-track": {
-      "description": "Iš karto blokuoti visą sekimą"
+      "description": "Iš karto blokuoti visą sekimą",
+      "menu": {
+        "blocker": "Sekimo blokavimas"
+      },
+      "name": "Nesekti"
     },
     "downloader": {
       "backend": {
@@ -939,9 +943,14 @@
           "label": "Tipas",
           "submenu": {
             "acrylic": "Akrilas",
+            "content": "Turinys",
+            "fullscreen-ui": "Pilno ekrano sąsaja",
             "mica": "Žėrutis",
             "none": "Joks",
-            "tabbed": "Atskirtas"
+            "tabbed": "Atskirtas",
+            "under-page": "Puslapio apačioje",
+            "under-window": "Lango apačioje",
+            "window": "Langas"
           }
         }
       },

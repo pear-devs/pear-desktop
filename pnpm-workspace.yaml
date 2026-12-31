@@ -24,3 +24,9 @@ engineStrict: true
 minimumReleaseAgeExclude:
   - vite@8.1.0
   - "@xmldom/xmldom@0.8.15"
+supportedArchitectures:
+  os:
+    - current
+  cpu:
+    - x64
+    - arm64
