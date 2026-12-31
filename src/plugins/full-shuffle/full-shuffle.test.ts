@@ -449,3 +449,29 @@ test('finishes a toggle that a session interrupted', async () => {
   expect(env.items()).toEqual(['b', 'a']);
   expect(env.nativeShuffles()).toBe(0);
 });
+
+test('keeps what a session added when a toggle was interrupted', async () => {
+  const pending: ((value: unknown) => void)[] = [];
+  const env = setup({
+    continuation: null,
+    respond: () => new Promise((resolve) => pending.push(resolve)),
+  });
+  env.plugin.attach();
+  await settle();
+  env.queue.shuffle();
+  const ours = env.store.dispatch;
+  env.store.dispatch = (action) => ours(action);
+  env.setSession(true);
+  env.store.dispatch({
+    type: 'ADD_ITEMS',
+    payload: { index: 2, items: [item('added')] },
+  });
+  pending[0](watchNext([item('b'), item('a')]));
+  await settle();
+  env.store.dispatch = ours;
+  env.setSession(false);
+  await settle();
+  expect(env.items()).toEqual(['a', 'b', 'added']);
+  expect(env.shuffleEnabled()).toBe(false);
+  expect(env.requests).toHaveLength(1);
+});

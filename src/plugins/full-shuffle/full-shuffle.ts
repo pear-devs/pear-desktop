@@ -76,6 +76,8 @@ export class FullShuffle {
   private pendingShuffle: boolean | undefined;
   /** A toggle whose rebuild a Music Together session cut short. */
   private unfinishedToggle: { enable: boolean; generation: number } | undefined;
+  /** The queue as the running session found it. */
+  private queueBeforeSession: string | undefined;
   private inFlight: { continuation: string; generation: number } | undefined;
 
   /** Bumped whenever the queue is replaced; stale async work checks it. */
@@ -165,8 +167,11 @@ export class FullShuffle {
   // session that was running when we attached also restores the dispatch it
   // found, which drops our hook; put it back.
   private readonly onSessionChange = () => {
-    if (this.detached || !this.store || this.page.musicTogetherSession())
+    if (this.detached || !this.store) return;
+    if (this.page.musicTogetherSession()) {
+      this.queueBeforeSession ??= this.queueIds();
       return;
+    }
     const repairHook = this.hookedDuringSession;
     this.hookedDuringSession = false;
     if (repairHook && this.store.dispatch !== this.dispatchHook) {
@@ -178,17 +183,27 @@ export class FullShuffle {
 
   private async resumeAfterSession() {
     const toggle = this.unfinishedToggle;
+    const edited = this.queueBeforeSession !== this.queueIds();
     this.unfinishedToggle = undefined;
+    this.queueBeforeSession = undefined;
     if (
       toggle &&
       toggle.generation === this.generation &&
       toggle.enable === this.state.shuffleEnabled &&
-      this.isActive() &&
-      (await this.finishToggle(toggle.enable))
+      this.isActive()
     ) {
-      return;
+      if (edited) {
+        // A rebuild would drop what the session changed; undo the flag instead.
+        this.dispatch({ type: 'SET_SHUFFLE_ENABLED', payload: !toggle.enable });
+      } else if (await this.finishToggle(toggle.enable)) {
+        return;
+      }
     }
     return this.loadRest();
+  }
+
+  private queueIds() {
+    return this.state.items.map(videoIdOf).join();
   }
 
   // YouTube Music only saves that button as a setting for the next play, so
