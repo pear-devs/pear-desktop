@@ -47,7 +47,17 @@ const MIN_TRACKS_PER_BATCH = 40;
 const EXTRA_BATCHES = 10;
 const SHUFFLE_PARAMS = 'wAEB8gECKAE=';
 
-type RebuildResult = 'rebuilt' | 'failed' | 'superseded';
+type RebuildResult = 'rebuilt' | 'failed' | 'superseded' | 'edited';
+
+/** The queue as an outstanding rebuild found it. */
+type Baseline = {
+  generation: number;
+  shuffled: boolean;
+  ids: (string | undefined)[];
+  continuation: string | undefined;
+  /** Someone changed the queue since; replacing it would lose that. */
+  edited: boolean;
+};
 
 const withTimeout = <T>(promise: Promise<T>, ms: number) =>
   new Promise<T>((resolve, reject) => {
@@ -76,8 +86,7 @@ export class FullShuffle {
   private pendingShuffle: boolean | undefined;
   /** A toggle whose rebuild a Music Together session cut short. */
   private unfinishedToggle: { enable: boolean; generation: number } | undefined;
-  /** The queue as the running session found it. */
-  private queueBeforeSession: string | undefined;
+  private baseline: Baseline | undefined;
   private inFlight: { continuation: string; generation: number } | undefined;
 
   /** Bumped whenever the queue is replaced; stale async work checks it. */
@@ -168,10 +177,8 @@ export class FullShuffle {
   // found, which drops our hook; put it back.
   private readonly onSessionChange = () => {
     if (this.detached || !this.store) return;
-    if (this.page.musicTogetherSession()) {
-      this.queueBeforeSession ??= this.queueIds();
-      return;
-    }
+    this.noteEdits();
+    if (this.page.musicTogetherSession()) return;
     const repairHook = this.hookedDuringSession;
     this.hookedDuringSession = false;
     if (repairHook && this.store.dispatch !== this.dispatchHook) {
@@ -183,27 +190,76 @@ export class FullShuffle {
 
   private async resumeAfterSession() {
     const toggle = this.unfinishedToggle;
-    const edited = this.queueBeforeSession !== this.queueIds();
     this.unfinishedToggle = undefined;
-    this.queueBeforeSession = undefined;
-    if (
-      toggle &&
-      toggle.generation === this.generation &&
-      toggle.enable === this.state.shuffleEnabled &&
-      this.isActive()
-    ) {
-      if (edited) {
-        // A rebuild would drop what the session changed; undo the flag instead.
-        this.dispatch({ type: 'SET_SHUFFLE_ENABLED', payload: !toggle.enable });
-      } else if (await this.finishToggle(toggle.enable)) {
-        return;
+    if (toggle) {
+      if (
+        toggle.generation === this.generation &&
+        toggle.enable === this.state.shuffleEnabled &&
+        this.isActive()
+      ) {
+        if (this.noteEdits()) return this.keepEditedQueue();
+        if (await this.finishToggle(toggle.enable)) return;
+      } else {
+        this.baseline = undefined;
       }
     }
     return this.loadRest();
   }
 
   private queueIds() {
-    return this.state.items.map(videoIdOf).join();
+    return this.state.items.map(videoIdOf);
+  }
+
+  /** Remembers the queue, unless an outstanding rebuild already did. */
+  private rememberQueue() {
+    if (this.baseline?.generation === this.generation) return;
+    this.baseline = {
+      generation: this.generation,
+      shuffled: this.state.shuffleEnabled,
+      ids: this.queueIds(),
+      continuation: this.queueEl!.queue.continuation,
+      edited: false,
+    };
+  }
+
+  /** Whether the queue was changed by anything but loading the playlist. */
+  private noteEdits() {
+    const base = this.baseline;
+    if (!base || base.generation !== this.generation) return false;
+    const ids = this.queueIds();
+    const sameStart = base.ids.every((id, i) => ids[i] === id);
+    // The player's own loading appends a batch and moves the continuation on.
+    const batchLoaded = this.queueEl!.queue.continuation !== base.continuation;
+    if (!sameStart || (ids.length > base.ids.length && !batchLoaded)) {
+      base.edited = true;
+    }
+    return base.edited;
+  }
+
+  /** Makes a change of our own without it counting as an edit. */
+  private changeQueue(change: () => void) {
+    const edited = this.noteEdits();
+    change();
+    if (!this.baseline || edited) return;
+    this.baseline.ids = this.queueIds();
+    this.baseline.continuation = this.queueEl!.queue.continuation;
+  }
+
+  private setContinuation(continuation: string | undefined) {
+    this.changeQueue(() => {
+      this.queueEl!.queue.continuation = continuation;
+    });
+  }
+
+  /** Gives up a rebuild that would drop the user's changes to the queue. */
+  private keepEditedQueue() {
+    const { shuffled } = this.baseline!;
+    this.baseline = undefined;
+    if (this.state.shuffleEnabled !== shuffled) {
+      this.dispatch({ type: 'SET_SHUFFLE_ENABLED', payload: shuffled });
+    }
+    this.page.log('queue was edited meanwhile, kept it as it is');
+    return this.loadRest();
   }
 
   // YouTube Music only saves that button as a setting for the next play, so
@@ -228,6 +284,7 @@ export class FullShuffle {
     ) {
       this.rebuildRequest++;
       this.pendingShuffle = undefined;
+      this.baseline = undefined;
       this.loadRest().catch(this.page.log);
     }
   };
@@ -261,6 +318,11 @@ export class FullShuffle {
       return nativeToggle();
     }
 
+    if (this.unfinishedToggle) {
+      this.unfinishedToggle = undefined;
+      this.baseline = undefined;
+    }
+    this.rememberQueue();
     this.dispatch({ type: 'SET_SHUFFLE_ENABLED', payload: enable });
 
     if (await this.finishToggle(enable)) return undefined;
@@ -280,6 +342,7 @@ export class FullShuffle {
       this.unfinishedToggle = { enable, generation: this.generation };
       return true;
     }
+    this.baseline = undefined;
     this.dispatch({ type: 'SET_SHUFFLE_ENABLED', payload: !enable });
     return false;
   }
@@ -335,6 +398,7 @@ export class FullShuffle {
       isFinitePlaylist(this.api.getPlaylistId())
     ) {
       if ((await this.rebuildAroundCurrent(true)) !== 'failed') return;
+      this.baseline = undefined;
     }
 
     return this.loadRest();
@@ -362,6 +426,7 @@ export class FullShuffle {
     const generation = this.generation;
     const request = ++this.rebuildRequest;
     this.pendingShuffle = shuffle;
+    this.rememberQueue();
     const superseded = () =>
       generation !== this.generation || request !== this.rebuildRequest;
     let parsed: ParsedPanel;
@@ -381,13 +446,20 @@ export class FullShuffle {
     } catch (error) {
       if (superseded()) return 'superseded';
       this.page.log('could not rebuild queue', error);
-      return 'failed';
+      if (!this.isActive() || !this.noteEdits()) return 'failed';
+      // The player's own shuffle would drop the changes too.
+      this.keepEditedQueue().catch(this.page.log);
+      return 'edited';
     } finally {
       if (request === this.rebuildRequest) this.pendingShuffle = undefined;
     }
 
     if (superseded()) return 'superseded';
     if (!this.isActive()) return 'failed';
+    if (this.noteEdits()) {
+      this.keepEditedQueue().catch(this.page.log);
+      return 'edited';
+    }
 
     const index = indexOfEntry(parsed.items, current, videoId);
     if (
@@ -401,6 +473,7 @@ export class FullShuffle {
     queueItems[index] = current;
 
     this.generation++;
+    this.baseline = undefined;
     if (shuffle !== this.state.shuffleEnabled) {
       this.dispatch({ type: 'SET_SHUFFLE_ENABLED', payload: shuffle });
     }
@@ -449,7 +522,7 @@ export class FullShuffle {
         const continuation = queue.continuation;
         seen.add(continuation);
         // Take the token so the player can't add the same batch too.
-        queue.continuation = undefined;
+        this.setContinuation(undefined);
         this.inFlight = { continuation, generation };
 
         let batch: ParsedPanel;
@@ -458,7 +531,7 @@ export class FullShuffle {
             await this.fetchNext(app, { continuation }),
           );
         } catch (error) {
-          if (sameQueue()) queue.continuation = continuation;
+          if (sameQueue()) this.setContinuation(continuation);
           throw error;
         } finally {
           if (this.inFlight?.continuation === continuation) {
@@ -467,7 +540,7 @@ export class FullShuffle {
         }
         if (!sameQueue()) return;
         if (!batch.found || !this.isActive()) {
-          queue.continuation = continuation;
+          this.setContinuation(continuation);
           if (!batch.found) this.page.log('unexpected continuation response');
           break;
         }
@@ -479,31 +552,33 @@ export class FullShuffle {
         );
         if (items.length) {
           const state = this.state;
-          this.dispatch({
-            type: 'ADD_ITEMS',
-            payload: {
-              nextQueueItemId: state.nextQueueItemId,
-              index: state.items.length,
-              items,
-              shuffleEnabled: false,
-              shouldAssignIds: true,
-            },
-          });
+          this.changeQueue(() =>
+            this.dispatch({
+              type: 'ADD_ITEMS',
+              payload: {
+                nextQueueItemId: state.nextQueueItemId,
+                index: state.items.length,
+                items,
+                shuffleEnabled: false,
+                shouldAssignIds: true,
+              },
+            }),
+          );
           loaded += items.length;
         }
 
         if (items.length < fresh.length) {
           // The next token would make the player skip the rest of this batch.
-          queue.continuation = undefined;
+          this.setContinuation(undefined);
           this.page.log(`stopped at the ${this.config.maxTracks} track cap`);
           break;
         }
         if (batch.continuation && seen.has(batch.continuation)) {
-          queue.continuation = undefined;
+          this.setContinuation(undefined);
           this.page.log('server repeated a batch, stopped loading');
           break;
         }
-        queue.continuation = batch.continuation;
+        this.setContinuation(batch.continuation);
       }
     } catch (error) {
       this.page.log('stopped loading the playlist', error);

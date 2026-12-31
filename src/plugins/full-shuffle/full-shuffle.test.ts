@@ -475,3 +475,126 @@ test('keeps what a session added when a toggle was interrupted', async () => {
   expect(env.shuffleEnabled()).toBe(false);
   expect(env.requests).toHaveLength(1);
 });
+
+const pendingSetup = (options: Setup = {}) => {
+  const pending: ((value: unknown) => void)[] = [];
+  const env = setup({
+    continuation: null,
+    respond: () => new Promise((resolve) => pending.push(resolve)),
+    ...options,
+  });
+  const add = (id: string, index: number) =>
+    env.store.dispatch({
+      type: 'ADD_ITEMS',
+      payload: { index, items: [item(id)] },
+    });
+  return { ...env, pending, add };
+};
+
+test('keeps what a session added when the answer comes after it', async () => {
+  const env = pendingSetup();
+  env.plugin.attach();
+  await settle();
+  env.queue.shuffle();
+  const ours = env.store.dispatch;
+  env.store.dispatch = (action) => ours(action);
+  env.setSession(true);
+  env.add('added', 2);
+  env.store.dispatch = ours;
+  env.setSession(false);
+  await settle();
+  env.pending[0](watchNext([item('b'), item('a')]));
+  await settle();
+  expect(env.items()).toEqual(['a', 'b', 'added']);
+  expect(env.shuffleEnabled()).toBe(false);
+  expect(env.nativeShuffles()).toBe(0);
+});
+
+for (const index of [1, 2]) {
+  test(`keeps a track the user added at ${index} during a shuffle`, async () => {
+    const env = pendingSetup();
+    env.plugin.attach();
+    await settle();
+    env.queue.shuffle();
+    env.add('added', index);
+    const edited = env.items();
+    env.pending[0](watchNext([item('b'), item('a')]));
+    await settle();
+    expect(env.items()).toEqual(edited);
+    expect(env.shuffleEnabled()).toBe(false);
+    // The next click starts afresh.
+    env.queue.shuffle();
+    env.pending[1](watchNext([item('b'), item('a')]));
+    await settle();
+    expect(env.shuffleEnabled()).toBe(true);
+    expect(env.items()).toEqual(['b', 'a']);
+  });
+}
+
+test('an edit between two quick toggles restores the real state', async () => {
+  const env = pendingSetup();
+  env.plugin.attach();
+  await settle();
+  env.queue.shuffle(); // on
+  env.add('added', 2);
+  env.queue.shuffle(); // off
+  env.pending[1](watchNext([item('a'), item('b')]));
+  await settle();
+  expect(env.items()).toEqual(['a', 'b', 'added']);
+  expect(env.shuffleEnabled()).toBe(false);
+});
+
+test('a batch that loads during a shuffle does not cancel it', async () => {
+  // Loaded by the plugin.
+  const env = pendingSetup({ continuation: 'c1' });
+  env.plugin.attach();
+  await settle();
+  env.queue.shuffle();
+  env.pending[0](page([item('c')]));
+  await settle();
+  env.pending[1](watchNext([item('b'), item('a'), item('c')]));
+  await settle();
+  expect(env.items()).toEqual(['b', 'a', 'c']);
+  expect(env.shuffleEnabled()).toBe(true);
+
+  // Loaded by the player.
+  const other = pendingSetup({
+    continuation: 'c1',
+    config: { loadWholePlaylist: false },
+  });
+  other.plugin.attach();
+  await settle();
+  other.queue.shuffle();
+  other.add('c', 2);
+  other.queue.continuation = 'c2';
+  other.pending[0](watchNext([item('b'), item('a'), item('c')]));
+  await settle();
+  expect(other.items()).toEqual(['b', 'a', 'c']);
+  expect(other.shuffleEnabled()).toBe(true);
+});
+
+test('a batch loaded by the plugin does not hide an edit', async () => {
+  const env = pendingSetup({ continuation: 'c1' });
+  env.plugin.attach();
+  await settle();
+  env.queue.shuffle();
+  env.add('added', 2);
+  env.pending[0](page([item('c')]));
+  await settle();
+  env.pending[1](watchNext([item('b'), item('a'), item('c')]));
+  await settle();
+  expect(env.items()).toEqual(['a', 'b', 'added', 'c']);
+  expect(env.shuffleEnabled()).toBe(false);
+});
+
+test('keeps an added track when the shuffle request fails', async () => {
+  const env = pendingSetup();
+  env.plugin.attach();
+  await settle();
+  env.queue.shuffle();
+  env.add('added', 2);
+  await new Promise((r) => setTimeout(r, 100)); // times out
+  expect(env.items()).toEqual(['a', 'b', 'added']);
+  expect(env.shuffleEnabled()).toBe(false);
+  expect(env.nativeShuffles()).toBe(0);
+});
