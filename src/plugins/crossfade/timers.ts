@@ -8,7 +8,12 @@
 // A dedicated worker's timers are not held back by either, so the ticks
 // come from there. If a worker can't be started, window timers are used.
 
-type Entry = { callback: () => void; repeat: boolean; fallback?: number };
+type Entry = {
+  callback: () => void;
+  ms: number;
+  repeat: boolean;
+  fallback?: number;
+};
 
 const WORKER_SOURCE = `
 const timers = new Map();
@@ -31,6 +36,15 @@ const entries = new Map<number, Entry>();
 let nextId = 1;
 let worker: Worker | null | undefined;
 
+const startFallback = (id: number, entry: Entry) => {
+  entry.fallback = entry.repeat
+    ? window.setInterval(entry.callback, entry.ms)
+    : window.setTimeout(() => {
+        entries.delete(id);
+        entry.callback();
+      }, entry.ms);
+};
+
 const getWorker = () => {
   if (worker !== undefined) return worker;
   try {
@@ -44,6 +58,16 @@ const getWorker = () => {
       if (!entry.repeat) entries.delete(id);
       entry.callback();
     };
+    // A blocked script (e.g. by a CSP) is reported here, not by the
+    // constructor. Without this, no timer would ever fire and a fade-in would
+    // leave the song silent.
+    worker.onerror = () => {
+      worker?.terminate();
+      worker = null;
+      for (const [id, entry] of entries) {
+        if (entry.fallback === undefined) startFallback(id, entry);
+      }
+    };
   } catch {
     worker = null;
   }
@@ -52,18 +76,13 @@ const getWorker = () => {
 
 const start = (callback: () => void, ms: number, repeat: boolean) => {
   const id = nextId++;
-  const entry: Entry = { callback, repeat };
+  const entry: Entry = { callback, ms, repeat };
   entries.set(id, entry);
   const thread = getWorker();
   if (thread) {
     thread.postMessage([id, ms, repeat]);
-  } else if (repeat) {
-    entry.fallback = window.setInterval(callback, ms);
   } else {
-    entry.fallback = window.setTimeout(() => {
-      entries.delete(id);
-      callback();
-    }, ms);
+    startFallback(id, entry);
   }
   return id;
 };

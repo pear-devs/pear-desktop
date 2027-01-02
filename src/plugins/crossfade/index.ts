@@ -543,6 +543,11 @@ export default createPlugin<
       const HANDOVER_MS = OVERLAP_MS + LEAD_MS;
       // No song change after the skip (e.g. end of the queue): give up
       const HANDOVER_TIMEOUT_MS = 3000;
+      // Too close to the end, the ramp no longer fits: leave the song alone
+      const LATEST_START_S = (HANDOVER_MS / 1000) + 0.5;
+      // `timeupdate` comes about every 250 ms, so a shorter "seconds before
+      // end" still needs some room before that point to start in
+      const EARLIEST_START_S = LATEST_START_S + 0.5;
 
       // Element volumes can go through a curve on the way out (Exponential
       // Volume cubes them), and an equal-power curve on the levels then dips
@@ -571,6 +576,10 @@ export default createPlugin<
         }
         return high;
       };
+      // Muting only mutes the video element, so a mute during the handover has
+      // to silence the copy here
+      const copyVolume = (level: number) =>
+        api.isMuted() ? SILENT_VOLUME : Math.max(level, SILENT_VOLUME);
       // Shares: 0 = silent, 1 = full.
       const setOverlap = (
         audio: HTMLAudioElement,
@@ -582,9 +591,8 @@ export default createPlugin<
         const videoLevel = levelFor(full * Math.sin((videoShare * Math.PI) / 2));
         videoGain.volume =
           targetVolume > 0 ? Math.min(videoLevel / targetVolume, 1) : 0;
-        audio.volume = Math.max(
+        audio.volume = copyVolume(
           levelFor(full * Math.sin((audioShare * Math.PI) / 2)),
-          SILENT_VOLUME,
         );
       };
       // Measured: the page can stall for ~0.5 s right as the handover begins,
@@ -622,6 +630,11 @@ export default createPlugin<
       // The handover started but the copy is still silent while it is pulled
       // in line; a song change now is a manual skip, not the handover's own
       let aligning = false;
+      // Calls off a handover that hasn't skipped yet and stays on this song.
+      // Also called from the `seeking` and `pause` events: a seek can finish
+      // between two steps, and polling `video.seeking` alone would miss it and
+      // skip the song anyway.
+      let cancelHandover: (() => void) | undefined;
       const handOver = () => {
         const audio = transitionAudio!;
         const run = ++handoverRun;
@@ -633,6 +646,15 @@ export default createPlugin<
         audio.playbackRate = video.playbackRate;
         const startGain = gain;
         let forwardClock = rampClock();
+        cancelHandover = () => {
+          cancelHandover = undefined;
+          handoverRun++;
+          handedOver = false;
+          ramping = false;
+          aligning = false;
+          audio.volume = SILENT_VOLUME;
+          videoGain.volume = startGain;
+        };
         const giveBack = () => {
           if (run !== handoverRun || !handedOver) return;
           handedOver = false;
@@ -657,13 +679,7 @@ export default createPlugin<
         const step = () => {
           if (run !== handoverRun) return;
           if (video.paused || video.seeking) {
-            // Paused or seeking mid-ramp: stay on this song, the video at
-            // full gain
-            handoverRun++;
-            handedOver = false;
-            ramping = false;
-            audio.volume = SILENT_VOLUME;
-            videoGain.volume = startGain;
+            cancelHandover?.();
             return;
           }
           const elapsed = forwardClock();
@@ -674,10 +690,11 @@ export default createPlugin<
             return;
           }
           ramping = false;
+          cancelHandover = undefined; // past the point of no return
           // Exact end values: the timeupdate fallback only fades the next
           // song in from a gain of exactly 0
           videoGain.volume = 0;
-          audio.volume = targetVolume * startGain;
+          audio.volume = copyVolume(targetVolume * startGain);
           // Go to next video (never on repeat one, see hasNextSong)
           api.nextVideo();
           // No song change came back (e.g. end of the queue): give the old
@@ -727,6 +744,7 @@ export default createPlugin<
         // Skipped while the copy was still silent: crossfade like any skip
         const handoverAudible = handedOver && !aligning;
         handoverRun++;
+        cancelHandover = undefined;
         handedOver = false;
         ramping = false;
         aligning = false;
@@ -773,8 +791,12 @@ export default createPlugin<
         }
 
         const before = this.config?.secondsBeforeEnd ?? 0;
+        // Wait for a running fade-in (e.g. resumed near the end): the handover
+        // would freeze the song at its current, nearly silent level
         if (
+          before <= 0 ||
           video.paused ||
+          videoFader ||
           !isReadyToCrossfade() ||
           handoverGaveUpFor === currentVideoID
         ) {
@@ -786,13 +808,15 @@ export default createPlugin<
         const time = songTime();
         if (
           length > before * 2 &&
-          time >= length - before &&
-          time < length - (HANDOVER_MS / 1000) - 0.5 &&
+          time >= length - Math.max(before, EARLIEST_START_S) &&
+          time < length - LATEST_START_S &&
           hasNextSong()
         ) {
           handOver();
         }
       });
+
+      video.addEventListener('seeking', () => cancelHandover?.());
 
       video.addEventListener('seeked', () => {
         if (transitionAudio && !handedOver) {
@@ -802,6 +826,7 @@ export default createPlugin<
       });
 
       video.addEventListener('pause', () => {
+        cancelHandover?.();
         transitionAudio?.pause();
         // A fade-out cannot resume in place; drop it
         for (const audio of [...fadingOut.keys()]) unload(audio);
